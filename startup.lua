@@ -219,13 +219,15 @@ for i=1,P do
 local k=M.chunks[i]
 local p=C(k.file,k.bytes)
 screen.setText(0,i*8-8,"["..i.."/"..P.."] "..(p and "Loading textures... " or "Downloading textures... "),white)
+screen.draw()
 local d=G(k.file,k.bytes)
 a(z(d))
 sleep(0)
 screen.addText(0,i*8-8,"DONE")
+screen.draw()
 end
 setmetatable(textures,{__index=function(t,k)if type(k)=="string" and not k:find(":",1,true) then return rawget(t,"minecraft:"..k) end end})
-term.clear()
+screen.clear()
 end
 
 local s=storage.get()
@@ -303,136 +305,319 @@ local function u(v,w)
     return A
 end
 
-local sortMode="count"
-local sortDescending=true
-local searchTerm=""
+local popup = screen.addFrame({
+    x = 50,
+    y = 50,
+    width = 100,
+    height = 80,
+    value = 0,
+    background = 8,
+    visible = false,
+})
 
-local function v(w)
-    return (w:lower():gsub("[_%s]+"," "):gsub("^%s+",""):gsub("%s+$",""))
+local function xxx()
+    popup.visible = false
 end
 
-local function prepareInventory(w,x)
-    local y,z,A,B,C={},{},{},{},{}
-    local D,E=os.clock(),v(x or "")
-    for _,F in ipairs({w.items or {},w.fluids or {}}) do
-        for G,H in pairs(F) do
-            local I=textures[G]
-            if I and (E=="" or v(G:match("^[^:]+:(.*)$") or G):find(E,1,true)) then
-                B[#B+1]={G,H,I}
-            end
-            if os.clock()-D>=0.025 then sleep(0);D=os.clock() end
-        end
-    end
-    local F,G=sortMode,sortDescending
-    table.sort(B,function(H,I)
-        if F=="count" then
-            if H[2]~=I[2] then
-                if G then return H[2]>I[2] else return H[2]<I[2] end
-            end
-            return H[1]<I[1]
-        end
-        if G then return H[1]>I[1] else return H[1]<I[1] end
-    end)
-    for H,I in ipairs(B) do
-        local J,K,L=I[1],I[2],I[3]
-        local M,N=r(K),q[J]
-        if not N or N[1]~=M or N[3]~=L then N={M,u(L,M),L} end
-        C[J]=N;y[H]=N[2];z[H]=J;A[H]=K
-        if os.clock()-D>=0.025 then sleep(0);D=os.clock() end
-    end
-    q=C
-    return m(y),z,A
+local cancel = popup.addButton({
+    x = 0,
+    y = 0,
+    width = 50,
+    height = 30,
+    text = "Cancel",
+    visible = true,
+    active = true,
+}):onClick(function() popup.visible = false end)
+
+local function openPopup()
+    popup.visible = true
+    repeat sleep(0.5); screen.draw()
+    until popup.visible == false
 end
 
-local rows,ids,counts=prepareInventory(s,searchTerm)
-local rowPos=1
-
-for i=rowPos, rowPos+8 do
-    if rows[i] then
-        term.drawPixels(0, (i-rowPos)*26+32, rows[i])
-    end
+local sortMode,sortDescending,searchTerm="count",true,""
+local rendering,searching=true,true
+local mouseBase=0
+local A,B,C,D={},{},{{},{}},{}
+local E,F,G,H,I,J=1,1,-1,0,-1,0
+local K,L,M,N={},{},1,{}
+local O,P,X
+local Q,R,S,T,U,V=term.drawPixels,math.max,math.abs,os.clock,os.queueEvent,os.pullEvent
+blank[25],blank[26]=k,k
+local function setRendering(w)
+if rendering==w then return end
+if not w then
+X=term.getPixels(1,8,50,20,true)
 end
+rendering=w
+if w then
+if X then Q(1,8,X);X=nil end
+K,L,G={},{},-1
+U("ir")
+end
+end
+local function onItemClick(type,id)
+if type=="middle_click" then
+    setRendering(false)
+    openPopup(type, id)
+    setRendering(true)
+end
+end
+local function aa(w)
+return (w:lower():gsub("[_%s]+"," "):gsub("^%s+",""):gsub("%s+$",""))
+end
+local function ab()
+return R(1,c((#B+7)/8-1)*26+1)
+end
+local function ac()
+J=J+1
+U("iv")
+end
+local function ad(w)
+local x,y,z={{},{}},{},false
+local l,m=sortMode,sortDescending
+local n=l~=O or m~=P
+local o,p=T()+.025,0
+for q,r in ipairs({w.totalItems or {},w.totalFluids or {}}) do
+for _,h in pairs(r) do
+local s,t=h.name,h.count
+local v=textures[s]
+if v then
+local w=C[q][s]
+local A1=w
+if not w or w[2]~=t or w[3]~=v then
+n=true
+z=z or not w
+A1={s,t,v,w and w[4] or aa(s:match("^[^:]+:(.*)$") or s)}
+A1[8]=q
+if w and w[3]==v then
+A1[5],A1[6]=w[5],w[6]
+end
+end
+x[q][s]=A1
+y[#y+1]=A1
+end
+p=p+1
+if p%128==0 and T()>=o then
+sleep(0)
+o=T()+.025
+end
+end
+end
+if #y~=#A then z,n=true,true end
+if not n then return end
+if not z then
+for i=1,#A do
+local v=A[i]
+y[i]=x[v[8]][v[1]]
+end
+end
+local function w(x,y)
+if l=="count" and x[2]~=y[2] then
+if m then return x[2]>y[2] end
+return x[2]<y[2]
+end
+if x[1]==y[1] then return x[8]<y[8] end
+if l=="count" or not m then return x[1]<y[1] end
+return x[1]>y[1]
+end
+for i=2,#y do
+if w(y[i],y[i-1]) then
+table.sort(y,w)
+break
+end
+end
+A,C,O,P=y,x,l,m
+ac()
+end
+local function ae()
+local y,z=-1
+while true do
+if y==J then V("iv") end
+while y~=J do
+local w,x,j=A,searchTerm,J
+local v,t=aa(x),w
+if v~="" then
+t={}
+local o=T()+.025
+for i=1,#w do
+if w[i][4]:find(v,1,true) then
+t[#t+1]=w[i]
+end
+if i%128==0 and T()>=o then
+sleep(0)
+if j~=J then break end
+o=T()+.025
+end
+end
+end
+if j==J then
+B,H,y=t,H+1,j
+if z~=x then
+E,F=1,1
+else
+local w=ab()
+E,F=a(E,w),a(F,w)
+end
+z=x
+U("ir")
+end
+end
+end
+end
+local function af(w)
+if not w[7] then
+local x=r(w[2])
+if not w[6] or w[5]~=x then
+w[5],w[6]=x,u(w[3],x)
+end
+w[7]=true
+end
+return w[6]
+end
+local function ag(w,x)
+local y=(w-1)*8
+if y>=#B then return blank end
+local z=D[w]
+if z and z[1]==H then
+x[w]=z
+return z[3]
+end
+local l,m={},z~=nil
+for i=1,8 do
+local v=B[y+i]
+l[i]=v and af(v)
+if m and z[2][i]~=l[i] then m=false end
+end
+local n
+if m then
+n=z[3]
+else
+n={}
+local o={}
+for i=1,24 do
+for j=1,8 do
+local v=l[j]
+o[j]=v and v[i] or j
+if not v then o[j]=blank[1]:sub(1,24) end
+end
+n[i]=b(o)
+end
+n[25],n[26]=k,k
+end
+x[w]={H,l,n}
+return n
+end
+local function ah(w)
+local x,y=c((w-1)/26)+1,(w-1)%26
+local z,l,m={}, {},1
+local n,o
+while m<=234 do
+local p=ag(x,l)
+local q=a(26,y+235-m)
+for i=y+1,q do
+local v=p[i]
+z[m]=v
+if v~=K[m] then
+n=n or m
+o=m
+end
+m=m+1
+end
+x,y=x+1,0
+end
+if n then
+Q(0,31+n,{unpack(z,n,o)})
+end
+D,K,L,M=l,z,B,w
+end
+local function ai()
+while true do
+if rendering then
+local w=F-E
+E=S(w)<.01 and F or E+w*.2
+local x=c(E)
+if x~=G or I~=H then
+ah(x)
+G,I=x,H
+end
+end
+if rendering and E~=F then
+sleep(0)
+else
+V("ir")
+end
+end
+end
+local function aj()
+while true do
+local w,x,y,z=V()
+if (w=="key" or w=="key_up") and (x==keys.leftShift or x==keys.rightShift) then
+N[x]=w=="key"
+elseif rendering then
+if w=="mouse_scroll" then
+F=R(1,a(F+x*20,ab()))
+U("ir")
+elseif w=="mouse_click" then
+y,z=y-mouseBase,z-mouseBase
+if y>=0 and y<192 and z>=32 and z<266 then
+local v=z+M-33
+if v%26<24 then
+local t=L[c(v/26)*8+c(y/24)+1]
+if t then
+    local q=x==1 and ((N[keys.leftShift] or N[keys.rightShift]) and "shift_click" or "left_click") or x==2 and "right_click" or x==3 and "middle_click"
+    if q then U("ic",q,t[1]) end
+end
+end
+end
+elseif w=="key" and searching then
+local v=keys.getName(x)
+if x==keys.backspace then
+if #searchTerm>0 then
+searchTerm=d(searchTerm,1,-2)
+screen.subText(3,18,1,searchBG)
+ac()
+end
+elseif x==keys.space or v and v:match("^[a-z]$") then
+v=x==keys.space and " " or v
+searchTerm=searchTerm..v
+screen.addText(3,18,v,searchBG)
+ac()
+end
+end
+end
+end
+end
+local function ak()
+while true do
+ad(s)
+sleep(1)
+s=storage.get()
+end
+end
+local function al()
+while true do
+local _,w,x=V("ic")
+if rendering then onItemClick(w,x) end
+end
+end
+Q(0,16,246,191,12)
+local sw, sh = term.getSize(2)
+local w, h = 150, 90
 
+local x = math.floor((sw - w) / 2)
+local y = math.floor((sh - h) / 2)
 
-local function updateScroll()
+term.drawPixels(x, y, 0, w, h)
+
+local function faa()
     while true do
-        local event, delta = os.pullEvent("mouse_scroll")
-
-        if event == "mouse_scroll" then
-            if delta > 0 then
-                rowPos = rowPos + 1
-            else
-                rowPos = rowPos - 1
-            end
-
-            screen.setText(100,150, tostring(rowPos), white)
-
-            if rowPos < 1 then rowPos = 1 end
-        end
+        screen.draw()
+        sleep(0.05)
     end
 end
 
-local searching = true
-
-local function updateSearch()
-    term.drawPixels(1,8,246,50,20)
-
-    while true do
-        if searching then
-            local event, key, isHeld = os.pullEvent("key")
-            local name = keys.getName(key)
-            local changed = false
-
-            if key == keys.backspace then
-                if #searchTerm > 0 then
-                    searchTerm = searchTerm:sub(1,-2)
-                    screen.subText(1,18,1,searchBG)
-                    changed = true
-                end
-            elseif name and name:match("^[a-z]$") then
-                searchTerm = searchTerm .. name
-                screen.addText(1,18,name,searchBG)
-                changed = true
-            elseif key == keys.space then
-                searchTerm = searchTerm .. " "
-                screen.addText(1,18," ",searchBG)
-                changed = true
-            end
-
-            if changed then
-                rowPos = 1
-                rows,ids,counts = prepareInventory(s,searchTerm)
-            end
-        else
-            sleep(0.1)
-        end
-    end
-end
-
-local function fixedScroll()
-    while true do
-        local currentRows = rows
-        local first = rowPos
-
-        for i = 0, 8 do
-            term.drawPixels(0,i+32+rowPos, currentRows[tonumber(first/26 + i)] or blank)
-        end
-
-        sleep(0.1)
-    end
-end
-
-local function storageRefresh()
-    while true do
-        s = storage.get()
-        rows,ids,counts=prepareInventory(s, searchTerm)
-
-        sleep(1)
-    end
-end
-
-parallel.waitForAll(updateScroll, fixedScroll, storageRefresh, updateSearch)
--- os.pullEvent("key")
+parallel.waitForAll(ak,ae,ai,aj,al,faa)
 
 -- quarantine.list()
 -- quarantine.get(name)
