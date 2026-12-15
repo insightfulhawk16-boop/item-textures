@@ -180,6 +180,7 @@ end
 end
 end
 end
+local memoryOnly=#D==0 and #E==0
 local function R(p)
 local h=assert(fs.open(p,"rb"))
 local d=h.readAll()
@@ -204,6 +205,7 @@ local n=fs.getFreeSpace(p)
 return n=="unlimited" and math.huge or n
 end
 local function W(n,d)
+if memoryOnly then return end
 
 for _,p in ipairs(D) do
 local a=fs.combine(p,F)
@@ -296,6 +298,7 @@ end
 end
 end
 local function clearCache(bytes)
+if memoryOnly then return end
 local reclaim={}
 cacheFiles(function(p,path) reclaim[p]=(reclaim[p] or 0)+fs.getSize(path) end)
 local available=0
@@ -374,7 +377,7 @@ local cached=validChunk(d,k)
 local sw,sh=term.getSize(2)
 local yy=((i-1)%math.max(1,math.floor(sh/9)))*9
 if yy==0 then term.clear() end
-local msg="["..i.."/"..P.."] "..(cached and "Loading textures... " or "Downloading textures... ")
+local msg="["..i.."/"..P.."] "..(cached and "Loading textures... " or memoryOnly and "Downloading to RAM... " or "Downloading textures... ")
 text(0,yy,msg,15,0,sw)
 if not cached then
 assert(not useLocal,"Local texture pack missing or invalid: "..k.file)
