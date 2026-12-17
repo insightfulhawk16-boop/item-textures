@@ -100,13 +100,15 @@ local function glyph(code, bg, fg)
     return rows
 end
 local function fill(x,y,w,h,color)
-    local sw,sh = term.getSize(2)
+    local sw,sh = app.frameW,app.frameH
+    if not sw then sw,sh=term.getSize(2) end
     local a,b,c,d = max(0,x),max(0,y),min(sw,x+w),min(sh,y+h)
     if a<c and b<d then draw(a,b,color,c-a,d-b) end
 end
 local function pixels(x,y,rows,limit)
     if #rows == 0 or #rows[1] == 0 then return end
-    local sw,sh = term.getSize(2)
+    local sw,sh = app.frameW,app.frameH
+    if not sw then sw,sh=term.getSize(2) end
     local a,b = max(0,x),max(0,y)
     local c,d = min(sw,x+#rows[1],limit or sw),min(sh,y+#rows)
     if a>=c or b>=d then return end
@@ -121,7 +123,12 @@ end
 local function text(x,y,value,bg,fg,width)
     if #value==0 then return end
     local parts,rows = {},{}
-    for i=1,#value do parts[i]=glyph(value:byte(i),bg,fg) end
+    local advance=0
+    for i=1,#value do
+        if width and advance>=width then break end
+        local g=glyph(value:byte(i),bg,fg);parts[#parts+1]=g;advance=advance+#g[1]
+    end
+    if #parts==0 then return end
     for j=1,8 do
         local row={}
         for i=1,#parts do row[i]=parts[i][j] end
@@ -637,6 +644,16 @@ app.netSearch=newEditor("")
 local function normalize(s)
     return (s:lower():gsub("[_%s]+"," "):gsub("^%s+",""):gsub("%s+$",""))
 end
+-- One normalized, literal search for Stock and both filter pickers.
+app.searchKey=function(id)
+    local name=normalize(id:match("^[^:]+:(.*)$") or id)
+    return name.." "..normalize(id),name
+end
+app.searchMatches=function(entry,query)
+    return query=="" or entry.search:find(query,1,true)~=nil
+end
+app.searchInput=function(s) return (s:gsub("[^%w_ :%-%./]","")) end
+
 local function maxScroll()
     return max(0,math.ceil(#filtered/columns)*pitch-gridHeight)
 end
@@ -660,7 +677,7 @@ local function refilter(reset)
     local query=normalize(search.value)
     local result={}
     for _,item in ipairs(all) do
-        if query=="" or item.search:find(query,1,true) then result[#result+1]=item end
+        if app.searchMatches(item,query) then result[#result+1]=item end
     end
     filtered=result
     if reset then scroll,target=0,0 else target=min(target,maxScroll()); scroll=min(scroll,maxScroll()) end
@@ -668,36 +685,97 @@ local function refilter(reset)
 end
 
 
-local basenameIcons={}
-for id,icon in pairs(textures) do
-    local base=id:match("^[^:]+:(.+)$") or id
-    local old=basenameIcons[base]
-    if old==nil then basenameIcons[base]=icon elseif old~=icon then basenameIcons[base]=false end
+-- Registry IDs are never rewritten for storage, recipes or filter commands.
+-- The CCI archive also contains names such as create:wrench/item. These
+-- identify alternate renders of an item, not an additional registry item.
+app.assetIdentity=function(key)
+    if key:sub(1,1)=="~" or key:match("^fluid:") then return nil end
+    local category,body=key:match("^(model)/(.+)$")
+    if not category then category,body=key:match("^(texture)/(.+)$") end
+    if not category then body=key end
+    local ns,path=body:match("^([^:/]+):(.+)$")
+    if not ns and category then ns,path=body:match("^([^:/]+)/(.+)$") end
+    if not ns then return nil end
+    local name,suffix=path:match("^(.+)/([^/]+)$")
+    if suffix=="item" or suffix=="block" then
+        return ns..":"..name,category=="texture" and "texture" or "model",suffix
+    end
+    local folder,rest=path:match("^([^/]+)/(.+)$")
+    if folder=="item" or folder=="items" then return ns..":"..rest,category or "asset","item" end
+    if folder=="block" or folder=="blocks" then return ns..":"..rest,category or "asset","block" end
+    if folder=="fluid" or folder=="fluids" then return ns..":"..rest,category or "asset","fluid" end
+    if folder=="entity" or folder=="models" or folder=="gui" then return nil end
+    if category=="model" then return ns..":"..path,category,"item" end
+    if not category then return ns..":"..path,"registry","item" end
+end
+-- Only exact, same-namespace candidates. Do not guess from another mod's basename.
+app.iconCandidates=function(id,kind)
+    local assetId=id:find(":",1,true) and id or "minecraft:"..id
+    local ns,path=assetId:match("^([^:]+):(.+)$")
+    if not ns then return {id} end
+    local keys,seen={},{}
+    local function add(k) if not seen[k] then seen[k]=true;keys[#keys+1]=k end end
+    local function model(medium)
+        add(assetId.."/"..medium)
+        add("model/"..assetId.."/"..medium)
+        for _,folder in ipairs({medium,medium.."s"}) do
+            add("model/"..ns..":"..folder.."/"..path)
+            add("model/"..ns.."/"..folder.."/"..path)
+        end
+    end
+    if kind==2 then
+        add("~"..assetId);add("fluid:"..assetId)
+        add("texture/"..ns..":fluid/"..path.."_still")
+        add("texture/"..ns..":block/"..path.."_still")
+        add("texture/"..ns..":fluid/"..path)
+        add(assetId);add(id)
+    else
+        -- The explicit inventory render wins. Prefer the canonical archive
+        -- image to a block-state model unless the canonical image is absent.
+        model("item")
+        add(assetId);add(id)
+        model("block")
+        add("model/"..assetId);add("model/"..ns.."/"..path)
+        for _,folder in ipairs({"item","block","items","blocks"}) do
+            add("texture/"..ns..":"..folder.."/"..path)
+            add("texture/"..ns.."/"..folder.."/"..path)
+            add(ns..":"..folder.."/"..path)
+        end
+    end
+    return keys
+end
+app.resolveIcon=function(id,kind)
+    local keys=app.iconCandidates(id,kind)
+    -- A chest is an entity-rendered block, not a plank cube. The generator
+    -- can fall back to its particle texture. Reject that known bad image if
+    -- it is byte-identical to an oak-plank icon, even across archive chunks.
+    local reject
+    if kind~=2 and (id=="minecraft:chest" or id=="minecraft:trapped_chest" or id=="chest" or id=="trapped_chest") then
+        reject={}
+        for _,key in ipairs(app.iconCandidates("minecraft:oak_planks",1)) do
+            local icon=rawget(textures,key)
+            if icon then reject[table.concat(icon)]=true end
+        end
+    end
+    for _,key in ipairs(keys) do
+        local icon=rawget(textures,key)
+        if icon and not (reject and reject[table.concat(icon)]) then return icon,key end
+    end
 end
 local fallbackIcons=setmetatable({},{__mode="v"})
 local function findIcon(id,kind)
     kind=kind or 1
-    local icon=rawget(textures,id)
-    if kind==2 then
-        icon=rawget(textures,"~"..id) or rawget(textures,"fluid:"..id) or rawget(textures,"texture/"..id:gsub(":",":fluid/").."_still") or rawget(textures,"texture/"..id:gsub(":",":block/").."_still") or rawget(textures,"texture/"..id:gsub(":",":fluid/")) or icon
-    end
-    if not icon and kind==1 then
-        local ns,path=id:match("^([^:]+):(.+)$")
-        if ns then
-            for _,prefix in ipairs({"item/","block/","items/","blocks/"}) do
-                local base=ns..":"..prefix..path
-                icon=rawget(textures,"texture/"..base) or rawget(textures,base) or rawget(textures,"model/"..base)
-                if icon then break end
-            end
-        end
-    end
-    if not icon and not id:find(":",1,true) then
-        icon=rawget(textures,"minecraft:"..id) or basenameIcons[id]
-    end
-    if icon then return icon end
-
-
+    if kind==2 then id=id:gsub("^~","") end
     local key=kind..":"..id
+    -- Archive data is immutable after startup. Cache the selected asset key,
+    -- including misses, to avoid allocating candidate lists on every refresh.
+    app.resolvedIconKeys=app.resolvedIconKeys or {}
+    local resolved=app.resolvedIconKeys[key]
+    if resolved==nil then
+        local _,assetKey=app.resolveIcon(id,kind)
+        resolved=assetKey or false;app.resolvedIconKeys[key]=resolved
+    end
+    if resolved then return rawget(textures,resolved) end
     if fallbackIcons[key] then return fallbackIcons[key] end
     local rows={}
     for y=1,textureSize do rows[y]=string.rep(string.char(C.black),textureSize) end
@@ -722,9 +800,49 @@ local function findIcon(id,kind)
     fallbackIcons[key]=rows
     return rows
 end
+-- Optional local diagnostic: terminal iconreport minecraft:chest create:wrench
+-- The report records actual archive keys and pixel bytes for offline inspection.
+if (...)=="iconreport" then
+    local args={...}
+    local f=assert(fs.open("icon-report.txt","w"))
+    local function line(v) f.writeLine(v) end
+    line("CCI icon report; size="..textureSize.."; load failures="..tostring(app.textureFailures or 0))
+    if #args==1 then args={"iconreport","minecraft:chest","minecraft:trapped_chest","minecraft:oak_planks","create:wrench"} end
+    for i=2,#args do
+        local id=args[i]
+        local _,selected=app.resolveIcon(id,1)
+        line("\nID "..id.." selected="..tostring(selected or "<text fallback>"))
+        local keys,seen=app.iconCandidates(id,1),{}
+        for _,key in ipairs(keys) do seen[key]=true end
+        -- Also include unrecognised variants, without using them for rendering.
+        local extra={}
+        local ns,path=id:match("^([^:]+):(.+)$")
+        if ns then
+            for key in pairs(textures) do
+                if not seen[key] and key:find(ns,1,true) and key:find(path,1,true) then extra[#extra+1]=key end
+            end
+        end
+        table.sort(extra)
+        for _,key in ipairs(extra) do keys[#keys+1]=key end
+        for _,key in ipairs(keys) do
+            local icon=rawget(textures,key)
+            if icon then
+                line((key==selected and "* " or "  ")..key)
+                local rows={}
+                for y,row in ipairs(icon) do rows[y]=(row:gsub(".",function(c) return string.format("%02x",c:byte()) end)) end
+                line(table.concat(rows,"/"))
+            end
+        end
+    end
+    f.close()
+    term.setGraphicsMode(0);term.clear();term.setCursorPos(1,1)
+    print("Wrote icon-report.txt")
+    return
+end
 local function updateInventory(snapshot,recipeList,forceSort)
     local nextItems,nextMap={},{}
     local changed=false
+    local idsChanged=false
     local craftable={}
     for _,r in pairs(recipeList or {}) do
         if type(r)=="table" and type(r.name)=="string" then craftable[r.name]=true end
@@ -737,10 +855,12 @@ local function updateInventory(snapshot,recipeList,forceSort)
         local icon=findIcon(id,kind)
         local canCraft=craftable[taskId]==true
         local old=byName[key]
+        if not old then idsChanged=true end
         local item=old
         if not old or old.count~=count or old.icon~=icon or old.craftable~=canCraft then
+            local searchKey,sortName=app.searchKey(id)
             item={id=id,taskId=taskId,count=count,icon=icon,kind=kind,craftable=canCraft,
-                search=normalize(id:match("^[^:]+:(.*)$") or id).." "..normalize(id),sortName=normalize(id:match("^[^:]+:(.*)$") or id)}
+                search=searchKey,sortName=sortName}
             changed=true
         end
         nextMap[key]=item; nextItems[#nextItems+1]=item
@@ -753,6 +873,9 @@ local function updateInventory(snapshot,recipeList,forceSort)
         add(fluid and id:sub(2) or id,0,fluid and 2 or 1)
     end
     if not forceSort and not changed and #nextItems==#all then return end
+    if idsChanged or (not sortHoldTimer and #nextItems~=#all) then
+        app.catalogRevision=(app.catalogRevision or 0)+1
+    end
     if sortHoldTimer then
 
 
@@ -905,9 +1028,9 @@ end
 app.drawStockControls=function()
     local width=app.stockRailWidth
     app.stockControls={}
-    if width<12 then return end
     local x=sw-width
     fill(x,gridTop,width,gridHeight,C.black)
+    if width<12 then return end
     local function control(y,label,action)
         local b={x=x+1,y=y,w=width-2,h=16,label=label,action=action}
         if y+b.h>sh then return end
@@ -1706,8 +1829,11 @@ do
     local function message(m,s)
         m.note=s;app.drawPartition()
     end
-    -- Texture keys include registry icons and raw assets. Only use registry-like
-    -- keys and recognizable item/fluid aliases; live IDs take precedence.
+    -- Index texture IDs once. Search cached normalized names, not texture keys.
+    local function nameOrder(a,b)
+        if a.sortName~=b.sortName then return a.sortName<b.sortName end
+        return a.id<b.id
+    end
     local function catalog()
         if app.filterCatalog then return app.filterCatalog end
         local result={item={},fluid={}}
@@ -1718,42 +1844,91 @@ do
             local fluid=key:match("^~(.+)$") or key:match("^fluid:(.+:.+)$")
             if fluid then add("fluid",fluid)
             else
-                local ns,path=key:match("^texture/([^:]+):fluid/(.+)$")
-                if ns then add("fluid",ns..":"..(path:gsub("_still$", ""):gsub("_flowing$", ""):gsub("_flow$", ""))) end
-                ns,path=key:match("^texture/([^:]+):block/(.+)_still$")
-                if ns then add("fluid",ns..":"..path) end
-                ns,path=key:match("^model/([^:]+):item/(.+)$")
-                if not ns then ns,path=key:match("^texture/([^:]+):item/(.+)$") end
-                if not ns then ns,path=key:match("^([^:/]+):item/(.+)$") end
-                if not ns then ns,path=key:match("^model/([^:]+):block/(.+)$") end
-                if ns then add("item",ns..":"..path)
-                elseif key:match("^[%w_.%-]+:[%w_./%-]+$") and not key:match("^[^:]+:block/") and not key:match("^[^:]+:fluid/") and not key:match("^[^:]+:entity/") then add("item",key) end
+                local id,category,medium=app.assetIdentity(key)
+                if id and medium=="fluid" then
+                    add("fluid",(id:gsub("_still$",""):gsub("_flowing$",""):gsub("_flow$","")))
+                elseif id and medium=="block" and category=="texture" and id:match("_still$") then
+                    add("fluid",(id:gsub("_still$","")))
+                elseif id and (category=="registry" or category=="model" and (medium=="item" or medium=="block")) then
+                    add("item",id)
+                end
             end
         end
-        app.filterCatalog=result;return result
+        local indexed={item={},fluid={}}
+        for _,medium in ipairs({"item","fluid"}) do
+            local entries={}
+            for id in pairs(result[medium]) do
+                local key,name=app.searchKey(id)
+                entries[#entries+1]={id=id,search=key,sortName=name}
+            end
+            table.sort(entries,nameOrder)
+            indexed[medium]={entries=entries,ids=result[medium]}
+        end
+        app.filterCatalog=indexed;return indexed
+    end
+    app.prepareFilterCatalog=catalog
+    local function source(m)
+        local revision=app.catalogRevision or 0
+        m.sources=m.sources or {}
+        local cached=m.sources[m.medium]
+        if cached and cached.revision==revision and cached.known==m.known then return cached end
+        local entries,seen={},{}
+        local static=catalog()[m.medium]
+        local function add(id,entry)
+            if type(id)~="string" then return end
+            if m.medium=="fluid" then id=id:gsub("^~","") end
+            if seen[id] or static.ids[id] or not id:match("^[%w_.%-]+:[%w_./%-]+$") then return end
+            seen[id]=true
+            if entry and entry.id==id then entries[#entries+1]=entry
+            else
+                local key,name=app.searchKey(id)
+                entries[#entries+1]={id=id,search=key,sortName=name}
+            end
+        end
+        for _,v in ipairs(all) do if (v.kind==2)==(m.medium=="fluid") then add(v.id,v) end end
+        for _,id in ipairs(m.known and m.known[m.medium] or {}) do add(id) end
+        table.sort(entries,nameOrder)
+        local merged,i,j={},1,1
+        local base=static.entries
+        while i<=#base and j<=#entries do
+            if nameOrder(entries[j],base[i]) then merged[#merged+1]=entries[j];j=j+1
+            else merged[#merged+1]=base[i];i=i+1 end
+        end
+        while i<=#base do merged[#merged+1]=base[i];i=i+1 end
+        while j<=#entries do merged[#merged+1]=entries[j];j=j+1 end
+        cached={entries=merged,revision=revision,known=m.known}
+        m.sources[m.medium]=cached
+        return cached
     end
     local function suggestions(m,p)
         local q=normalize(m.editor.value)
-        -- A namespaced paste is still supported, but search uses the path only.
-        q=normalize(q:match("^[^:]+:(.*)$") or q)
         if q=="" then return nil end
-        local cached=m.matches
-        if cached and m.matchQuery==q and m.matchMedium==m.medium then return cached end
-        local found,seen,excluded={},{},{}
+        local src=source(m)
+        if m.matches and m.matchQuery==q and m.matchSource==src then return m.matches end
+        local candidates=src.entries
+        -- Extending a query can only narrow literal substring matches.
+        if src.query and q:sub(1,#src.query)==src.query then candidates=src.candidates end
+        local found,matched,excluded={},{},{}
         for _,id in ipairs(p.partition) do excluded[id]=true end
-        local function add(id)
-            if type(id)~="string" or seen[id] or excluded[id] then return end
-            seen[id]=true
-            local path=normalize(id:match("^[^:]+:(.+)$") or id)
-            local at=path:find(q,1,true)
-            if at then found[#found+1]={id=id,path=path,rank=path==q and 0 or at==1 and 1 or 2} end
+        for _,entry in ipairs(candidates) do
+            if app.searchMatches(entry,q) then
+                matched[#matched+1]=entry
+                if not excluded[entry.id] then found[#found+1]=entry end
+            end
         end
-        for id in pairs(catalog()[m.medium]) do add(id) end
-        for _,v in ipairs(all) do if (v.kind==2)==(m.medium=="fluid") then add(v.id) end end
-        for _,id in ipairs(m.known and m.known[m.medium] or {}) do add(id) end
-        table.sort(found,function(a,b) if a.rank~=b.rank then return a.rank<b.rank end;if a.path~=b.path then return a.path<b.path end;return a.id<b.id end)
-        m.matches,m.matchQuery,m.matchMedium=found,q,m.medium
+        src.query,src.candidates=q,matched
+        m.matches,m.matchQuery,m.matchSource=found,q,src
         return found
+    end
+    app.drawPartitionEditor=function()
+        local m=modal
+        if not m or m.kind~="partition" or m.small or not m.field or m.context then return end
+        local f=m.field
+        fill(f.x,f.y,f.w,f.h,C.input)
+        drawEditor(m.editor,f.x+2,f.y+1,f.w-4,C.input,C.white,blink and not m.saving)
+        if m.editor.value=="" then
+            text(f.x+3,f.y+1,"Search "..(m.medium=="fluid" and "fluids" or "items").."...",C.input,C.black,f.w-6)
+        end
     end
     app.drawPartition=function()
         local m=modal
@@ -1798,9 +1973,8 @@ do
         m.priority=button(x+w-46,ty,40,"Edit");ty=ty+16
         end
         m.field={x=x+5,y=ty,w=w-43,h=12}
-        local f=m.field
-        fill(f.x,f.y,f.w,f.h,C.input);drawEditor(m.editor,f.x+2,f.y+1,f.w-4,C.input,C.white,blink and not m.context and not m.saving)
-        if m.editor.value=="" and not blink then text(f.x+3,f.y+2,"Search "..(m.medium=="fluid" and "fluids" or "items").."...",C.input,C.black,f.w-6) end
+        -- Draw the field before the context menu; blinking must not paint over it.
+        local context=m.context;m.context=nil;app.drawPartitionEditor();m.context=context
         m.add=button(x+w-35,ty-1,30,"Add")
         ty=ty+15
         local cell=textureSize+4
@@ -1809,19 +1983,28 @@ do
         local gh=max(0,y+h-40-gy)
         local matches=suggestions(m,p)
         if matches then
-            local rh=cell;local rows=floor(gh/rh);local cols=max(1,floor((gw-4)/112));local cw=floor((gw-4)/cols)
-            local totalRows=math.ceil(#matches/cols);m.maxScroll=max(0,totalRows-rows);m.scroll=max(0,min(m.scroll or 0,m.maxScroll))
-            fill(gx,gy,gw,gh,C.search)
-            for r=0,rows-1 do for col=0,cols-1 do local v=matches[(m.scroll+r)*cols+col+1];if v then
-                local xx,yy=gx+col*cw,gy+r*rh;local bg=(r+col)%2==0 and C.buttonLight or C.search
-                fill(xx,yy,cw-1,rh-1,bg)
-                pixels(xx+2,yy+2,planIcon(m.medium=="fluid" and "~"..v.id or v.id,bg))
-                text(xx+cell,yy+3,itemName(v.id),bg,C.black,cw-cell-3)
-                text(xx+cell,yy+13,v.id,bg,C.black,cw-cell-3)
-                m.hits[#m.hits+1]={x=xx,y=yy,w=cw-1,h=rh-1,id=v.id,suggestion=true}
-            end end end
+            local cell,pitch=textureSize,textureSize+2
+            local cols=max(1,floor((gw-4)/cell))
+            local rows=max(1,floor(gh/pitch))
+            local totalRows=math.ceil(#matches/cols)
+            m.maxScroll=max(0,totalRows-rows);m.scroll=max(0,min(m.scroll or 0,m.maxScroll))
+            m.grid={x=gx,y=gy,w=gw,h=gh}
+            fill(gx,gy,gw,gh,C.black)
+            for r=0,rows-1 do for col=0,cols-1 do
+                local v=matches[(m.scroll+r)*cols+col+1]
+                if v then
+                    local xx,yy=gx+col*cell,gy+r*pitch
+                    local icon=findIcon(v.id,m.medium=="fluid" and 2 or 1)
+                    local visible=min(cell,gh-r*pitch)
+                    if visible>0 then
+                        if visible<cell then local clipped={};for i=1,visible do clipped[i]=icon[i] end;icon=clipped end
+                        pixels(xx,yy,icon,gx+gw-4)
+                        m.hits[#m.hits+1]={x=xx,y=yy,w=cell,h=visible,id=v.id,suggestion=true}
+                    end
+                end
+            end end
             scrollbar(gx+gw-3,gy,gh,rows,totalRows,m.scroll)
-            if #matches==0 then text(gx+3,gy+3,"No matches - full ID still works",C.search,C.black,gw-6) end
+            if #matches==0 then text(gx+3,gy+3,"No matches - full ID still works",C.black,C.white,gw-6) end
         else
         local cols=max(1,floor((gw-5)/cell));local rows=floor(gh/cell)
         m.cols,m.rows=cols,rows
@@ -1842,7 +2025,7 @@ do
         end end
         if rows>0 then scrollbar(gx+gw-3,gy,gh,rows,math.ceil(#p.partition/cols),m.scroll) end
         end
-        text(x+5,y+h-38,matches and (#matches.." matches - click to add") or m.chosen or (#p.partition.." filters - right-click to remove"),C.panel,C.black,w-10)
+        text(x+5,y+h-38,matches and (m.preview or (#matches.." matches - L:add R:ID")) or m.chosen or (#p.partition.." filters - right-click to remove"),C.panel,C.black,w-10)
         text(x+5,y+h-29,m.saving and "Saving..." or m.note or (m.import and (p.enabled and "Import enabled" or "Import disabled") or p.mode=="input" and "Into storage only" or p.mode=="export" and "Out of storage only" or "Import and export"),C.panel,C.black,w-10)
         m.reset=button(x+48,y+h-19,40,"Reset")
         m.save=button(x+w-45,y+h-19,40,"Save")
@@ -1874,7 +2057,7 @@ do
         end
         local p=selected(m)
         for _,v in ipairs(p.partition) do if v==id then message(m,"Already in partition");return end end
-        p.partition[#p.partition+1]=id;m.dirty[m.medium]=true;m.editor=newEditor("");m.matches=nil;m.chosen=id;m.scroll=math.huge;m.note=nil;app.drawPartition()
+        p.partition[#p.partition+1]=id;m.dirty[m.medium]=true;m.editor=newEditor("");m.matches=nil;m.preview=nil;m.chosen=id;m.scroll=math.huge;m.note=nil;app.drawPartition()
     end
     app.partitionEvent=function(e,a,b,c,ctrl)
         local m=modal
@@ -1925,18 +2108,28 @@ do
                 elseif inside(m.add,b,c) then app.clickSound();add(m);return
                 elseif inside(m.field,b,c) then clickEditor(m.editor,b-m.field.x-2);app.drawPartition();return end
                 for _,hit in ipairs(m.modes) do if inside(hit,b,c) then app.clickSound();selected(m).mode=hit.mode;m.dirty[m.medium]=true;m.note=nil;app.drawPartition();return end end
-                for _,hit in ipairs(m.media) do if inside(hit,b,c) then app.clickSound();m.medium=hit.medium;m.scroll=0;m.chosen=nil;m.editor=newEditor("");m.note=nil;app.drawPartition();return end end
+                for _,hit in ipairs(m.media) do if inside(hit,b,c) then app.clickSound();m.medium=hit.medium;m.scroll=0;m.chosen=nil;m.preview=nil;m.matches=nil;m.editor=newEditor("");m.note=nil;app.drawPartition();return end end
             end
             for _,hit in ipairs(m.hits) do
                 if inside(hit,b,c) then
-                    if hit.suggestion then if a==1 then app.clickSound();add(m,hit.id) end;return end
+                    if hit.suggestion then
+                        if a==1 then app.clickSound();add(m,hit.id)
+                        elseif a==2 then m.preview=hit.id;app.drawPartition() end
+                        return
+                    end
                     m.chosen=hit.id
                     if a==2 then m.context={id=hit.id,x=b,y=c} end
                     app.drawPartition();return
                 end
             end
         elseif e=="key" and (a==keys.enter or a==keys.numPadEnter) then add(m)
-        elseif edit(m.editor,e,a,ctrl,function(s)return (s:gsub("[\r\n]","")) end,256) then m.note=nil;m.scroll=0;m.matches=nil;app.drawPartition() end
+        else
+            local before=m.editor.value
+            if edit(m.editor,e,a,ctrl,app.searchInput,128) then
+                if m.editor.value~=before then m.note=nil;m.preview=nil;m.scroll=0;m.matches=nil end
+                blink=true;app.drawPartition()
+            end
+        end
     end
     app.partitionRefresh=function()
         if modal and modal.kind=="partition" then
@@ -2115,7 +2308,7 @@ do
             m.loading=false
             if ok and app.acceptStock(v) then
                 status=stop and "Auto stock disabled" or "Auto stock saved"
-                if modal==m then close() end
+                if modal==m then app.extraDrawn=nil;modal=nil;headerDirty=true;resetGrid();os.queueEvent("inventory_redraw") end
             else
                 app.stockRevision=nil
                 m.note=errorCode(v)=="stock_changed" and "Rule changed. Reopen to edit." or "Auto stock save failed"
@@ -2448,8 +2641,60 @@ local function networkWorker()
     end
 end
 
+-- Compose a whole event in RAM, then send one changed rectangle to the terminal.
+-- This prevents a visible clear / background-only / partially drawn button frame.
+do
+    local nativeDraw=draw
+    local rows,shown,dirty={}, {}, {}
+    local width,height=0,0
+    app.beginFrame=function()
+        local w,h=term.getSize(2)
+        app.frameW,app.frameH=w,h
+        if w~=width or h~=height then
+            width,height=w,h;rows,shown,dirty={},{},{}
+            local empty=string.rep(string.char(C.black),w)
+            for y=1,h do rows[y]=empty;dirty[y]=true end
+        end
+    end
+    draw=function(x,y,data,w,h)
+        local solid=type(data)=="number"
+        if solid then data=string.rep(string.char(data),w) else h=#data;w=#data[1] end
+        if w<=0 or h<=0 then return end
+        for i=1,h do
+            local yy=y+i
+            local old=rows[yy]
+            if old then
+                local line=solid and data or data[i]
+                local nextRow=old:sub(1,x)..line..old:sub(x+w+1)
+                if nextRow~=old then rows[yy]=nextRow;dirty[yy]=true end
+            end
+        end
+    end
+    app.presentFrame=function()
+        local left,right,top,bottom=width,0,nil,nil
+        for y in pairs(dirty) do
+            local old,new=shown[y],rows[y]
+            if old~=new then
+                local a,b=1,width
+                if old then
+                    while a<=b and old:byte(a)==new:byte(a) do a=a+1 end
+                    while b>a and old:byte(b)==new:byte(b) do b=b-1 end
+                end
+                left=min(left,a-1);right=max(right,b)
+                top=min(top or y,y);bottom=max(bottom or y,y)
+            end
+        end
+        if top then
+            local patch={}
+            for y=top,bottom do patch[#patch+1]=rows[y]:sub(left+1,right);shown[y]=rows[y] end
+            nativeDraw(left,top-1,patch)
+        end
+        dirty={}
+    end
+end
+
 local function eventLoop()
-    layout(); redrawMain()
+    app.beginFrame();layout(); redrawMain();app.presentFrame()
     local held={}
     local blinkTimer=os.startTimer(0.5)
     local scrollTimer
@@ -2458,6 +2703,7 @@ local function eventLoop()
     end
     while true do
         local event,a,b,c,message=os.pullEvent()
+        app.beginFrame()
         if event=="mouse_click" or event=="mouse_drag" or event=="mouse_up" then
             b,c=b-mouseBase,c-mouseBase
         end
@@ -2468,7 +2714,7 @@ local function eventLoop()
             if message[2]==0 or message[2]==2 then finishTask(message[1],message[2],message[3]) end
         elseif event=="timer" and a==blinkTimer then
             blink=not blink; blinkTimer=os.startTimer(0.5)
-            if modal then if modal.kind=="amount" then drawDialog() elseif modal.kind=="setting" then app.drawSetting() elseif modal.kind=="partition" then app.drawPartition() elseif modal.kind=="extra" then app.drawExtra() end else headerDirty=true end
+            if modal then if modal.kind=="amount" then drawDialog() elseif modal.kind=="setting" then app.drawSetting() elseif modal.kind=="partition" then app.drawPartitionEditor() elseif modal.kind=="extra" then app.drawExtra() end else headerDirty=true end
         elseif event=="timer" and app.pageNoticeTimers[a] then
             app.expirePageNotice(a)
         elseif event=="timer" and a==app.noticeTimer then
@@ -2485,7 +2731,7 @@ local function eventLoop()
                 gridDirty=true
             end
         elseif event=="term_resize" then
-            layout();if modal then modal.pressed=nil end
+            layout();if modal then modal.pressed=nil;drawPage() end
             if modal and modal.kind=="extra" then
                 app.drawExtra()
             elseif modal and modal.kind=="partition" then
@@ -2496,13 +2742,14 @@ local function eventLoop()
                 local m=modal
                 local ok=m.kind=="failure" and failureLayout(m) or m.kind=="amount" and dialogLayout(m) or m.kind=="plan" and planLayout(m)
                 if ok then
-                    redrawMain();drawPage()
                     if m.kind=="failure" then drawFailure(m) elseif m.kind=="plan" then drawPlan(m) else drawDialog() end
                 elseif m.kind=="failure" then table.insert(failures,1,m.raw);modal=nil;redrawMain()
                 elseif m.kind=="plan" then closePlan(false) else closeAmountDialog(false) end
             else redrawMain() end
         elseif event=="inventory_storage" then
+            local revision=app.catalogRevision
             updateInventory(latestSnapshot,latestRecipes)
+            if revision~=app.catalogRevision and modal and modal.kind=="partition" and modal.editor.value~="" and not modal.context then app.drawPartition() end
         elseif event=="inventory_plan" then
             if modal and modal.kind=="plan" and modal.reply then
                 modal.result=modal.reply;modal.reply=nil
@@ -2537,7 +2784,7 @@ local function eventLoop()
             end
         else
             local before=search.value
-            if edit(search,event,a,ctrl,function(s) return (s:gsub("[^%w_ :%-%.]","")) end,128) then
+            if edit(search,event,a,ctrl,app.searchInput,128) then
                 if search.value~=before then status=""; refilter(true) end
                 blink=true; headerDirty=true
             end
@@ -2551,7 +2798,9 @@ local function eventLoop()
             elseif headerDirty then drawPage() end
             animate()
         end
+        app.presentFrame()
     end
 end
 
+app.prepareFilterCatalog()
 parallel.waitForAll(eventLoop,networkWorker)
