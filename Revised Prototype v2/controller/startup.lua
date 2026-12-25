@@ -2646,7 +2646,10 @@ for _,v in ipairs(choices) do if not v[5] then
 local lead=lk[v[1] or v[3]]
 if lead and lead[5]==1 and lead.fed and lead[1]==j[1] and not lead.stop
 and not lead.follow and not lead.parent and not lead.leftovers
-and not lead.read and not lead[9] and lead.maxFill and lead.maxFill>1 then
+-- An output transfer cannot change the fully supplied owner's input quota.
+-- Attaching a follower here only reserves its stock; the owner will take
+-- the next fresh input snapshot before the follower actually feeds.
+and not lead.read and (not lead[9] or lead[14]=="o") and lead.maxFill and lead.maxFill>=1 then
 local ready=true
 for i=1,4 do if v[i]~=lead[6][i] or v[i] and (qt[v[i]] or lk[v[i]]~=lead) then ready=false end end
 for _,x in ipairs(lead[21]) do if x[5]>0 then ready=false;break end end
@@ -2787,8 +2790,9 @@ if not v[5] then
 local fed=j[12]
 for _,data in pairs(j[22]) do fed=math.min(fed,math.floor(data[2]/data[1])) end
 local timeout=cf.machineTimeout or cf.timeout or 300;if timeout<=0 then timeout=300 end
-if j.retryAt and nt<j.retryAt then return end
-j.retryAt=nil
+-- A short output transfer backs off only output retries, not input refills.
+local outputDue=not j.retryAt or nt>=j.retryAt
+if outputDue then j.retryAt=nil end
 local final=fed==j[12]
 if final then for _,w in ipairs(j[17]) do
 for _,p in ipairs(w[4]) do if p[3]>0 then final=false;break end end
@@ -2853,11 +2857,14 @@ for _,x in ipairs(j[21]) do if x[5]>0 then done=false;break end end
 if not done and timeout>0 and nt-j[7]>timeout*1000 then
 error("No transfer progress for "..k.." on "..tostring(v[2] or v[4]),0)
 end
-if #h>0 then send(o,j,"o",h);return end
-if not done then
-if not o[14] then feed(o,j,nt) end
-return
-end
+-- When both directions have work, alternate rather than letting a steady
+-- stream of output receipts starve input top-ups until a stack is exhausted.
+-- feed() uses the fresh input ceiling, outstanding reservations and its own
+-- retry clock. An occupied input slot (including an in-place output) still
+-- has no room, so it naturally falls through to output draining.
+if not done and not o[14] and (not outputDue or #h==0 or j[14]~="i") and feed(o,j,nt) then return end
+if #h>0 and outputDue then send(o,j,"o",h);return end
+if not done then return end
 if j.follow then
 local tail=j.follow
 for _,n in ipairs(v) do if n then lk[n]=tail end end
