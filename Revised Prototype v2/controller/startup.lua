@@ -3959,7 +3959,11 @@ return true,{deliveries=rows,requested=rows[1].requested,moved=rows[1].moved,rea
 end
 local dest=destination(k)
 if a[3] and (not dest or not peripheral.hasType(dest,fl(k) and "fluid_storage" or "inventory")) then return false,{"tbox_missing",fl(k) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end
-return submit(b,{k,a[2],"shell:"..id,delivery=a[3] and dest or nil})
+-- New shell clients bind submission to the reviewed plan and provide a
+-- stable ID so a lost acknowledgement can be checked without resubmitting.
+if a[4]~=nil and (type(a[4])~="string" or a[4]=="") then return invalid() end
+if a[5]~=nil and (type(a[5])~="string" or #a[5]>128 or not a[5]:match("^[%w:_%-]+$") or not a[4]) then return invalid() end
+return submit(b,{k,a[2],"shell:"..(a[5] or id),nil,a[4],delivery=a[3] and dest or nil})
 end
 if kind~="autostock" and kind~="import" and kind~="export" then return invalid() end
 local data=extras.ioCopy();local action=a[1]
@@ -4039,7 +4043,7 @@ table.sort(h.tasks,function(a,b) return a.createdAt==b.createdAt and a.id<b.id o
 for _,q in ipairs(cq) do h.tasks[#h.tasks+1]=one(q[1]) end
 if id==true then for i=#hq,1,-1 do local t=ht[hq[i]][5];if t then h.tasks[#h.tasks+1]=t end end end
 return true,h
-elseif a=="tasks.plan" then
+elseif a=="tasks.plan" or a=="submit.plan" then
 if type(id)~="string" or id=="" or not pos(x) then return false,{"invalid"} end
 if next(ds) then return false,{"recovery"} end
 if op then return false,{"training"} end
@@ -4052,6 +4056,15 @@ local d,c=bk.refresh(false);if d and c then vd(d);db=d end
 rg();rf()
 end
 if #bk.missing>0 then return nil,{"recipe_missing",bk.missing} end
+if a=="submit.plan" then
+if y~=nil and type(y)~="boolean" then return nil,{"invalid"} end
+local k,why=extras.shellKey(id);if not k then return nil,{"invalid",why} end
+id=k
+if y then
+local dest=fl(k) and extras.fluidDestination() or not fl(k) and cf.commandBox or nil
+if not dest or not peripheral.hasType(dest,fl(k) and "fluid_storage" or "inventory") then return nil,{"tbox_missing",fl(k) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end
+end
+end
 return plan(id,x,true)
 end)
 if not advisory then pl=false end
@@ -4467,7 +4480,7 @@ for _,request in ipairs(h) do
 local c,b,v=table.unpack(request)
 local ok,err
 if c==1818 and type(v)=="table" and v[1]=="ui" and type(v[2])=="string"
-and (v[3]=="storage.get" or v[3]=="tasks.plan" or v[3]=="automation.catalog") then
+and (v[3]=="storage.get" or v[3]=="tasks.plan" or v[3]=="submit.plan" or v[3]=="automation.catalog") then
 ok,err=pcall(extras.query,b,v)
 else ok,err=pcall(req,c,b,v) end
 if not ok then lg(err) end
@@ -5377,4 +5390,3 @@ pcall(parallel.waitForAll,table.unpack(calls))
 end
 if not ok then lg(e) end
 
--- x
