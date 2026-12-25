@@ -4370,14 +4370,74 @@ if not fl(name) and (dest and not peripheral.hasType(dest,"inventory") and perip
 or not db[name] and (db["~"..name] or extras.io.stock["~"..name])) then return "~"..name end
 return name
 end
+-- Shell-only shorthand. Keep full IDs in plans, recipes and automation rules.
+function extras.shellResource(name,medium,dest)
+if type(name)~="string" or #name>257 then return nil,"Invalid resource ID" end
+if name:match("^[%w_.%-]+:[%w_./%-]+$") then return name end
+if not name:match("^[%w_./%-]+$") then return nil,"Invalid resource ID" end
+local found={}
+local function add(k)
+if type(k)~="string" then return end
+local kind=fl(k) and "fluid" or "item";if fl(k) then k=k:sub(2) end
+if (not medium or medium==kind) and k:match("^[%w_.%-]+:[%w_./%-]+$") and k:match("^[^:]+:(.+)$")==name then found[k]=true end
+end
+for k,g in pairs(db) do add(k);for _,r in ipairs(g) do
+for _,x in ipairs(r[3]) do add(x[1]) end
+for _,x in ipairs(r[4]) do add("~"..x[1]) end
+for _,x in ipairs(r[8] or {}) do add(x[1]) end
+end end
+for k in pairs(extras.io.stock) do add(k) end
+for _,g in pairs(extras.io.exports) do for k in pairs(g) do add(k) end end
+local q=reads(true)
+for _,n in ipairs(it) do if medium~="fluid" then q.add(n,"list") end end
+for _,n in ipairs(ft) do if medium~="item" then q.add(n,"tanks") end end
+for _,n in ipairs({cf.commandBox or false,cf.commandFluidBox or false,dest or false}) do
+if n and medium~="fluid" and peripheral.hasType(n,"inventory") then q.add(n,"list") end
+if n and medium~="item" and peripheral.hasType(n,"fluid_storage") then q.add(n,"tanks") end
+end
+for _,row in pairs(q.run(true)) do
+for _,x in pairs(row.list or {}) do add(x.name) end
+for k in pairs(row.fluids or {}) do add("~"..k) end
+end
+local names={};for k in pairs(found) do names[#names+1]=k end;table.sort(names)
+if #names==1 then return names[1] end
+if #names>1 then return nil,"Ambiguous resource '"..name.."'; use one of: "..table.concat(names,", ") end
+return nil,"Unknown resource '"..name.."'; use its full mod:id (or stock/teach it first)"
+end
+function extras.shellPeripheral(name,selector)
+if type(name)~="string" or name=="" then return nil,"Expected peripheral name" end
+local found={}
+for _,n in ipairs(peripheral.getNames()) do
+local k=selector and not name:match("_%d+$") and n:gsub("_%d+$","") or n
+if k==name or not name:find(":",1,true) and k:match("[^:]+$")==name then found[k]=true end
+end
+local names={};for k in pairs(found) do names[#names+1]=k end;table.sort(names)
+if #names==1 then return names[1] end
+if #names>1 then return nil,"Ambiguous peripheral '"..name.."'; use one of: "..table.concat(names,", ") end
+return nil,"Unknown peripheral '"..name.."'"
+end
+function extras.shellFluids(ff)
+local result={};local count=0
+for name,amount in pairs(ff) do
+count=count+1
+if count>64 or not pos(amount) or amount>2147483647 then return nil,"Fluid input (positive whole mB, at most 64 fluids)" end
+local k,why=extras.shellResource(name,"fluid")
+if not k then return nil,why end
+if result[k] then return nil,"Duplicate fluid: "..k end
+result[k]=amount
+end
+return result
+end
 function extras.shellKey(name,dest)
 if type(name)~="string" then return nil,"Expected resource ID" end
-local forceItem=name:match("^item:([%w_.%-]+:[%w_./%-]+)$")
-if forceItem then return forceItem end
-local explicit=name:match("^fluid:([%w_.%-]+:[%w_./%-]+)$")
-if explicit then name="~"..explicit end
-if not name:match("^~?[%w_.%-]+:[%w_./%-]+$") or #name>257 then return nil,"Invalid resource ID" end
-if fl(name) then return name end
+local medium
+if name:sub(1,5)=="item:" then medium="item";name=name:sub(6)
+elseif name:sub(1,6)=="fluid:" then medium="fluid";name=name:sub(7)
+elseif fl(name) then medium="fluid";name=name:sub(2) end
+local resolved,why=extras.shellResource(name,medium,dest)
+if not resolved then return nil,why end
+name=resolved
+if medium=="item" then return name elseif medium=="fluid" then return "~"..name end
 if dest then
 local i,f=peripheral.hasType(dest,"inventory"),peripheral.hasType(dest,"fluid_storage")
 if i and not f then return name elseif f and not i then return "~"..name end
@@ -4386,10 +4446,16 @@ local i,f=db[name]~=nil or extras.io.stock[name]~=nil,db["~"..name]~=nil or extr
 for _,g in pairs(db) do for _,r in ipairs(g) do
 for _,x in ipairs(r[3]) do if x[1]==name then i=true end end
 for _,x in ipairs(r[4]) do if x[1]==name then f=true end end
+for _,x in ipairs(r[8] or {}) do if x[1]==name then i=true end;if x[1]=="~"..name then f=true end end
 end end
+for _,g in pairs(extras.io.exports) do if g[name] then i=true end;if g["~"..name] then f=true end end
 local q=reads(true)
 for _,n in ipairs(it) do q.add(n,"list") end
 for _,n in ipairs(ft) do q.add(n,"tanks") end
+for _,n in ipairs({cf.commandBox or false,cf.commandFluidBox or false,dest or false}) do
+if n and peripheral.hasType(n,"inventory") then q.add(n,"list") end
+if n and peripheral.hasType(n,"fluid_storage") then q.add(n,"tanks") end
+end
 for _,row in pairs(q.run(true)) do
 for _,x in pairs(row.list or {}) do if x.name==name then i=true end end
 if (row.fluids or {})[name] then f=true end
@@ -4432,7 +4498,26 @@ function extras.command(kind,a,b,id)
 if type(a)~="table" then return false,{"invalid"} end
 local function int(x,low,max) return type(x)=="number" and x%1==0 and x>=low and x<=(max or 2147483647) end
 local function invalid()return false,{"invalid","Check "..tostring(kind).." help"} end
-if kind=="peripheral" and a[1]=="set" then return extras.setPeripheral(a[2],a[3]) end
+if kind=="register" then
+local ports={};local any=false
+for i=1,4 do
+local name=a[i]
+if name==false then ports[i]=false
+else
+local n,why=extras.shellPeripheral(name);if not n then return false,{"invalid",why} end
+if not peripheral.hasType(n,i<=2 and "inventory" or "fluid_storage") then return false,{"invalid","Wrong endpoint type: "..n} end
+if n==tn or st[n] or isBox(n) or qt[n] or ts[n] or extras.ioEndpoint(n) then return false,{"invalid","Reserved endpoint: "..n} end
+ports[i]=n;any=true
+end
+end
+if not any then return invalid() end
+return true,{ports=ports}
+end
+if kind=="peripheral" and a[1]=="set" then
+if a[2]=="crafter" or a[3]=="" then return extras.setPeripheral(a[2],a[3]) end
+local n,why=extras.shellPeripheral(a[3]);if not n then return false,{"invalid",why} end
+return extras.setPeripheral(a[2],n)
+end
 if kind=="submit" or kind=="request" then
 if not int(a[2],1) or a[3]~=nil and type(a[3])~=(kind=="request" and "table" or "boolean") then return invalid() end
 if op or pl then return false,{"busy"} end
@@ -4440,13 +4525,15 @@ local k,why=extras.shellKey(a[1]);if not k then return false,{"invalid",why} end
 local function destination(key) return fl(key) and extras.fluidDestination() or not fl(key) and cf.commandBox or nil end
 if kind=="request" then
 local amounts={[k]=a[2]};local keys={k}
-for name,amount in pairs(a[3] or {}) do
+local ff,why=extras.shellFluids(a[3] or {});if not ff then return false,{"invalid",why} end
+for name,amount in pairs(ff) do
 if type(name)~="string" or not name:match("^[%w_.%-]+:[%w_./%-]+$") or not int(amount,1) then return invalid() end
 local fluid="~"..name
 if amounts[fluid] then return false,{"invalid","Duplicate requested resource: "..name} end
 amounts[fluid]=amount;keys[#keys+1]=fluid
 end
 if #keys>65 then return invalid() end
+if op or pl then return false,{"busy"} end
 for _,key in ipairs(keys) do if not destination(key) or not peripheral.hasType(destination(key),fl(key) and "fluid_storage" or "inventory") then return false,{"tbox_missing",fl(key) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end end
 local rows={};pl=true
 local ok,e=pcall(function()
@@ -4506,12 +4593,13 @@ local why;k,why=extras.shellKey(a[2]);if not k then return false,{"invalid",why}
 if not int(a[3],1) or not int(a[4] or 0,0,86400) then return invalid() end
 ok,e=extras.stockAPI(k,{amount=a[3],delay=a[4] or 0,limit=data.stock[k] and data.stock[k].limit})
 elseif kind=="export" then
-n=a[3];if type(n)~="string" then return invalid() end
-local why;k,why=extras.shellKey(a[2],n);if not k then return false,{"invalid",why} end
+local why;n,why=extras.shellPeripheral(a[3]);if not n then return false,{"invalid",why} end
+k,why=extras.shellKey(a[2],n);if not k then return false,{"invalid",why} end
 if a[4]~=nil and not int(a[4],1) or a[5]~=nil and type(a[5])~="boolean" or not int(a[6] or 500,0,86400000) then return invalid() end
 ok,e=extras.ioAPI("automation.export",k,n,a[4] or (fl(k) and 1000 or 64),a[5]==true,a[6] or 500)
 else
-n=a[2];if type(n)~="string" or not int(a[3] or 0,0) then return invalid() end
+local why;n,why=extras.shellPeripheral(a[2]);if not n then return false,{"invalid",why} end
+if not int(a[3] or 0,0) then return invalid() end
 local changes={}
 for _,medium in ipairs({"item","fluid"}) do
 if peripheral.hasType(n,medium=="item" and "inventory" or "fluid_storage") then
@@ -5386,7 +5474,7 @@ for i,x in ipairs(endpoints) do if x then
     assert(not st[x] and not isBox(x) and not qt[x],"Machine I/O unavailable: "..x)
     assert(peripheral.hasType(x,i<=2 and "inventory" or "fluid_storage"),x)
 end end
-if md==2 then assert(ii~=oo or not ii,"Item I/O must be separate") end
+if md==2 and not (session and session.registered) then assert(ii~=oo or not ii,"Item I/O must be separate") end
 local pre=reads()
 extras.machineReads(pre,endpoints,nil,true);pre.add(ii,"size")
 if next(ff) then
@@ -5970,6 +6058,9 @@ local ok,e=pcall(wr,"peripherals.json",nm)
 if not ok then nm[id]=old;return false,{"invalid_or_write",tostring(e)} end
 return true,{saved=true}
 elseif cmd=="scan.begin" then
+if type(id)=="table" and id.shell==true and type(id.ff)=="table" then
+local ff,why=extras.shellFluids(id.ff);if not ff then return false,{"invalid",why} end;id.ff=ff
+end
 if pl or next(qs) or #cq>0 or next(lk) or next(extras.writers)
    or op and (not next(P.scans) or type(id)~="table" or id.mode==3) then
     return false,{"busy","Wait for active tasks to finish"}
@@ -5982,6 +6073,22 @@ local n=cf.commandBox
 if not n then return false,{"tbox_missing","Set the shared TBOX first"} end
 if not n or not peripheral.hasType(n,"inventory") or tn==n or ts[n] or st[n] or qt[n] or extras.ioEndpoint(n) then return false,{"invalid","Check TBOX or scanner"} end
 local selectors,selected
+if id.shell==true then
+if id.mode==1 and type(id.selectors)=="table" then
+if #id.selectors<1 or #id.selectors>64 or not pcall(arr,id.selectors) then return false,{"invalid","Select 1-64 machine names or types"} end
+local resolved={}
+for _,key in ipairs(id.selectors) do
+local k,e=extras.shellPeripheral(key,true);if not k then return false,{"invalid",e} end;resolved[#resolved+1]=k
+end
+id.selectors=resolved;id.sel=resolved[1]
+elseif id.mode==2 then
+for i=1,4 do if id.io[i] then
+local k,e=extras.shellPeripheral(id.io[i]);if not k then return false,{"invalid",e} end
+if not peripheral.hasType(k,i<=2 and "inventory" or "fluid_storage") then return false,{"invalid","Wrong endpoint type: "..k} end
+id.io[i]=k
+end end
+end
+end
 -- Legacy shell clients send a bare peripheral type as sel.
 if id.mode==1 and not id.selectors and type(id.sel)=="string" and not peripheral.isPresent(id.sel) then
     id.selectors={id.sel}
@@ -6028,7 +6135,7 @@ if id.sel and (id.sel==n or id.sel==tn or ts[id.sel] or isBox(id.sel)) then retu
 for k,a in pairs(id.ff) do if type(k)~="string" or not k:match("^[%w_.%-]+:[%w_./%-]+$") or not pos(a) or a>2147483647 then return false,{"invalid","Fluid input (positive whole mB)"} end end
 local saved=textutils.unserialiseJSON(textutils.serialiseJSON(cf),{parse_empty_array=false})
 local s={owner=b,id=id.ticket or request,source=n,mode=id.mode,sel=id.sel,io=io,ff=id.ff,fromBox=fromBox,selectors=selectors,
-state="pending",saved=saved,lease=os.clock()+30}
+state="pending",saved=saved,lease=os.clock()+30,registered=id.shell==true and id.exact==true}
 if type(s.id)~="string" or #s.id>128 then return false,{"invalid"} end
 if id.mode~=3 then
     if P.scans[s.id] then return false,{"busy","Duplicate scan ticket"} end
