@@ -1778,13 +1778,40 @@ local order={t,j,#j,q,false,false,{}};order[18]=summary.rows;return order
 end
 -- A role default is applied once. Deleting it in the network menu is an
 -- explicit choice and survives both reboot and detach/attach.
-extras.grids={};extras.gridQ={};extras.relayOrder={}
-function extras.vanilla(n)
-if type(n)~="string" then return false end
-if n:match("^minecraft:crafter_%d+$") then return true end
+extras.grids={};extras.gridQ={};extras.relayOrder={};extras.crafterTypes={}
+function extras.crafterType(n)
 local kinds=table.pack(pcall(peripheral.getType,n))
 if kinds[1] then for i=2,kinds.n do local kind=kinds[i];if type(kind)=="string" and (kind=="minecraft:crafter" or kind:match("^minecraft:crafter_%d+$")) then return true end end end
 return false
+end
+function extras.vanilla(n)
+return type(n)=="string" and (n:match("^minecraft:crafter_%d+$")~=nil or extras.crafterTypes[n]==true)
+end
+-- Query metadata only when enumerating the network or seeing a new name.
+-- Role checks and scheduler candidate checks must not query wired types.
+function extras.crafterNames(names)
+local grids,seen,complete={},{},true
+for _,n in ipairs(names or peripheral.getNames()) do
+if not seen[n] then
+seen[n]=true
+if not n:match("^minecraft:crafter_%d+$") and extras.crafterTypes[n]==nil then extras.crafterTypes[n]=extras.crafterType(n) end
+if extras.vanilla(n) then
+if peripheral.hasType(n,"inventory") then grids[#grids+1]=n else complete=false end
+end
+end
+end
+for n in pairs(extras.crafterTypes) do if not seen[n] then extras.crafterTypes[n]=nil end end
+return grids,complete
+end
+-- Compare live membership, not raw attach-event counts. The relay and buffer
+-- must still be present and every crafter on the shared pulse must be known.
+function extras.gridConnected(relay,buffer,grids)
+if cf.buffer~=buffer or extras.relay~=relay or not relay or not buffer or not peripheral.isPresent(relay) or not peripheral.hasType(buffer,"inventory") then return false end
+local live,complete=extras.crafterNames()
+if not complete or #live~=#grids then return false end
+local expected={};for _,n in ipairs(grids) do expected[n]=true end
+for _,n in ipairs(live) do if not expected[n] then return false end end
+return true
 end
 function extras.turtleReady(n,v)
 return v and v[1] and not st[n] and not qt[n] and not lk[n] and not rr[n]
@@ -1803,14 +1830,19 @@ end
 function extras.special(n) return extras.reserved(n) or n and (n==cf.commandBox or n==cf.commandFluidBox) end
 function extras.attachment(n,present)
 local t=extras.relayOrder
-for i=#t,1,-1 do if t[i]==n then table.remove(t,i) end end
-if present and (n:match("^redstone_relay_%d+$") or n:match(":redstone_relay_%d+$") or peripheral.hasType(n,"redstone_relay")) then t[#t+1]=n end
-if extras.vanilla(n) or not present and (n==extras.relay or n==cf.buffer or (function() for _,g in ipairs(extras.grids) do if g==n then return true end end end)()) then extras.gridRevision=(extras.gridRevision or 0)+1 end
+local known=false
+for i=#t,1,-1 do if t[i]==n then known=true;if not present then table.remove(t,i) end end end
+if present and not known and (n:match("^redstone_relay_%d+$") or n:match(":redstone_relay_%d+$") or peripheral.hasType(n,"redstone_relay")) then t[#t+1]=n end
+if not present and n==extras.relay then extras.gridLow=nil end
+-- Invalidate an alias on a real disappearance; a duplicate attach event is
+-- not by itself a topology change. Discovery owns the revision counter.
+if not present then extras.crafterTypes[n]=nil end
 end
 function extras.discover()
 local types={["create:item_vault"]="itemContainers",["create_connected:item_silo"]="itemContainers",
 ["create:fluid_tank"]="fluidContainers",["create_connected:fluid_vessel"]="fluidContainers"}
-local names,assigned,grids,relays=peripheral.getNames(),{},{},{}
+local names,assigned,relays=peripheral.getNames(),{},{}
+local grids=extras.crafterNames(names)
 local changed=cf.crafter~=nil
 cf.crafter=nil -- legacy manual selection is no longer used
 cf.autoSeen=cf.autoSeen or {}
@@ -1843,7 +1875,6 @@ cf[kind]=cf[kind] or {};cf[kind][n]=true
 end
 cf.autoSeen[n]=true;changed=true
 elseif extras.vanilla(n) then
-if peripheral.hasType(n,"inventory") then grids[#grids+1]=n end
 for _,k in ipairs({"itemContainers","fluidContainers"}) do
 if cf[k] and cf[k][n]~=nil then cf[k][n]=nil;changed=true end
 end
@@ -2175,7 +2206,7 @@ os.queueEvent("schedule")
 end
 function extras.gridPulse(batch,relay,buffer,revision,grids)
 local function connected()
-assert(revision==extras.gridRevision and cf.buffer==buffer and not next(ds),"Crafter network changed")
+assert(extras.gridConnected(relay,buffer,grids) and not next(ds),"Crafter network changed: check relay, buffer and connected crafters")
 end
 local function snapshot()
 local q=reads();q.add(buffer,"list")
@@ -3845,7 +3876,9 @@ local h=textutils.unserialiseJSON(textutils.serialiseJSON(cf),{parse_empty_array
 local ok,e=nc(h);if not ok then return false,e end
 return true,{role=role,name=""}
 end
-if n==tn or extras.vanilla(n) or not peripheral.hasType(n,key=="commandFluidBox" and "fluid_storage" or "inventory") then return false,{"invalid",key=="commandFluidBox" and "Expected a wired fluid tank" or "Expected a wired inventory"} end
+if n==tn or not peripheral.isPresent(n) or extras.vanilla(n) or not peripheral.hasType(n,key=="commandFluidBox" and "fluid_storage" or "inventory") then return false,{"invalid",key=="commandFluidBox" and "Expected a wired fluid tank" or "Expected a wired inventory"} end
+if extras.crafterTypes[n]==nil then extras.crafterTypes[n]=extras.crafterType(n) end
+if extras.vanilla(n) then return false,{"reserved",n} end
 if lk[n] or ts[n] or qt[n] or held(n) or extras.special(n) and not (key=="commandFluidBox" and n==cf.commandBox or key=="commandBox" and n==cf.commandFluidBox) or extras.ioEndpoint(n) or extras.needed(n) then return false,{"reserved",n} end
 if key=="buffer" then
 for grid in pairs(lk) do if extras.vanilla(grid) then return false,{"busy",grid} end end
@@ -4970,15 +5003,16 @@ end
 -- Training on a vanilla-only network uses one empty grid, with every
 -- other crafter idle. The output is unknown, so no result is pre-credited.
 function extras.sampleGrid(s,box,grid,stop)
-local relay,buffer,revision=extras.relay,cf.buffer,extras.gridRevision
+local relay,buffer,grids=extras.relay,cf.buffer,extras.grids
 assert(extras.gridCount({{"turtle"},1,{}})>0 and grid,"Connect a relay and configure an empty buffer, or connect an idle crafting turtle")
 local cells,spare=extras.center(box)
 local function inspect()
 local q=reads();q.add(box,"list");q.add(buffer,"list")
-for _,n in ipairs(extras.grids) do q.add(n,"list") end
+assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
+for _,n in ipairs(grids) do q.add(n,"list") end
 local data=q.run()
-assert(extras.gridRevision==revision,"Crafter network changed")
-for _,n in ipairs(extras.grids) do if n~=grid then assert(not next(data[n].list),"Clear "..n) end end
+assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
+for _,n in ipairs(grids) do if n~=grid then assert(not next(data[n].list),"Clear "..n) end end
 return data[box].list,data[grid].list,data[buffer].list
 end
 extras.power(relay,false);sleep(.25)
@@ -5027,7 +5061,10 @@ if not matches(actual) or next(before) or stop() then
 undo(actual);if stop() then return {} end
 error(staged.error or "Grid changed before pulse",0)
 end
-local ok,e=pcall(function()extras.power(relay,true);sleep(.1)end)
+local ok,e=pcall(function()
+assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed before pulse")
+extras.power(relay,true);sleep(.1)
+end)
 extras.power(relay,false);assert(ok,e);sleep(.2)
 local products
 for i=1,11 do
