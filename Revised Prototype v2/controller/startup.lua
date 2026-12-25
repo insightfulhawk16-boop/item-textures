@@ -1618,11 +1618,12 @@ local ok=mt(m,n,v) and online(v) and (#r[3]==0 or v[1]) and (#r[4]==0 or v[3]) a
 if ok then mc=mc+1;for _,n in ipairs(v) do if n then sn[n]=true end end end
 end end end
 end
-mc=mc+extras.gridCount(r)
+local gridCount,gridReason=extras.gridCount(r)
+mc=mc+gridCount
 local out=r[2];for _,v in ipairs(r[8] or {}) do if v[1]==k then out=out+v[2] end end
 local ct=math.ceil(a/out);local bm=1
 if ct>64*(cf.limit or 4096) then ok=false;er={"planning_limit",k,a} end
-if mc==0 then ok=false;er={"machines",k,r[1]} end
+if mc==0 then ok=false;er={"machines",k,r[1],gridReason} end
 local tu=#r[1]==1 and r[1][1]=="turtle"
 local ip,fp,demands={},{},{}
 local function reserve(name,amount,slot,q)
@@ -1796,7 +1797,8 @@ if not seen[n] then
 seen[n]=true
 if not n:match("^minecraft:crafter_%d+$") and extras.crafterTypes[n]==nil then extras.crafterTypes[n]=extras.crafterType(n) end
 if extras.vanilla(n) then
-if peripheral.hasType(n,"inventory") then grids[#grids+1]=n else complete=false end
+grids[#grids+1]=n
+if not peripheral.hasType(n,"inventory") then complete=false end
 end
 end
 end
@@ -1901,10 +1903,23 @@ extras.relayOrder=order;extras.relay=order[1];extras.grids=grids
 if changed then rg();wr("network.json",cf) end
 end
 function extras.gridCount(r)
-if #r[1]~=1 or r[1][1]~="turtle" or not extras.relay or not peripheral.isPresent(extras.relay) or not cf.buffer or qt[cf.buffer] or not peripheral.hasType(cf.buffer,"inventory") then return 0 end
-for _,n in ipairs(extras.grids) do if qt[n] or not peripheral.hasType(n,"inventory") then return 0 end end
-for _,x in ipairs(r[3]) do for i=3,#x,2 do if x[i]~=1 then return 0 end end end
-return #extras.grids
+if #r[1]~=1 or r[1][1]~="turtle" then return 0 end
+for _,x in ipairs(r[3]) do for i=3,#x,2 do if x[i]~=1 then return 0,"Vanilla crafter requires one item per recipe cell" end end end
+if not extras.relay or not peripheral.isPresent(extras.relay) then return 0,"No connected redstone relay" end
+if not cf.buffer then return 0,"Craft buffer not configured (peripheral set buffer)" end
+if qt[cf.buffer] then return 0,"Craft buffer quarantined: "..cf.buffer end
+if not peripheral.isPresent(cf.buffer) then return 0,"Craft buffer disconnected: "..cf.buffer end
+-- Admission checks known membership, not a momentary inventory response.
+-- The worker checks live topology and valid inventories before any transfer.
+local grids=extras.grids
+local stale=#grids==0
+for _,n in ipairs(grids) do if not peripheral.isPresent(n) then stale=true;break end end
+if stale then grids=extras.crafterNames() end
+if #grids==0 then return 0,"No connected vanilla crafter" end
+for _,n in ipairs(grids) do
+if qt[n] then return 0,"Crafter quarantined: "..n end
+end
+return #grids,nil,grids
 end
 local function isBox(n)
 if extras.special(n) then return true end
@@ -1942,7 +1957,8 @@ local workers={}
 for n,v in pairs(ts) do if extras.turtleReady(n,v) and not isBox(n) then workers[#workers+1]=n end end
 table.sort(workers)
 for _,n in ipairs(workers) do t[#t+1]={n,n,false,false,n} end
-if extras.gridCount(r)>0 then for _,n in ipairs(extras.grids) do t[#t+1]={n,n,false,false,n,vanilla=true} end end
+local count,_,grids=extras.gridCount(r)
+if count>0 then for _,n in ipairs(grids) do t[#t+1]={n,n,false,false,n,vanilla=true} end end
 else
 for n,g in pairs(mn) do for _,v in ipairs(g) do if mt(k,n,v) and on(v) then t[#t+1]=v end end end
 end
@@ -1952,7 +1968,7 @@ end
 -- Parallel transfers have three phases. Validate shared sources and record
 -- destination baselines, issue budgeted calls, then verify aggregate credits.
 -- A failed call never aborts a sibling and is never replayed as a zero.
-local function mv(h,phase)
+local function mv(h,phase,gridOutput)
 -- Craft scheduler already reserves source quantities and destination space.
 -- Use the transfer result directly; leave the stricter path below for
 -- manual scans, cleanup, bus automation, and other non-craft operations.
@@ -1997,7 +2013,19 @@ return pc(n,"getItemDetail",s)
 end
 if not isDest and x.checked then
 d.ok,d.before=true,x.checked;x.checked=nil
-else queue[#queue+1]=function()d.ok,d.before=pcall(d.read) end end
+else queue[#queue+1]=function()
+if gridOutput then
+-- Read failures are retried, never the transfer itself. An empty destination
+-- is valid; use a list to distinguish empty slots from invalid nil details.
+d.ok,d.before=pcall(extras.gridSettle,function()
+local items=extras.gridList(n);local item=items[s]
+if not item then return nil end
+local detail=d.read()
+assert(type(detail)=="table" and detail.name==item.name and detail.count==item.count and detail.nbt==item.nbt,"Inventory detail unavailable: "..n)
+return detail
+end,not isDest and function(v)return v~=nil end or nil)
+else d.ok,d.before=pcall(d.read) end
+end end
 return d
 end
 local inputs,outputs={},{}
@@ -2044,8 +2072,11 @@ end
 pj(moves)
 local verify={}
 for _,d in pairs(dst) do if d.sum>0 then verify[#verify+1]=function()
-local ok,v=pcall(d.read)
-if not ok or (not v or v.name~=d.k or v.nbt~=d.nbt or v.count<(d.before and d.before.count or 0)+d.sum) then
+local function matches(v)return v and v.name==d.k and v.nbt==d.nbt and v.count>=(d.before and d.before.count or 0)+d.sum end
+local ok,v
+if gridOutput then ok,v=pcall(extras.gridSettle,function()return extras.gridList(d.n)[d.s] end,matches)
+else ok,v=pcall(d.read) end
+if not ok or not matches(v) then
 for _,i in ipairs(d.ids) do counts[i]=nil;fail(i,"Unconfirmed delivery") end
 end
 end end end
@@ -2232,20 +2263,40 @@ end
 sleep(.1)
 end
 end
+function extras.gridSnapshot(relay,buffer,grids,box,withSize)
+local function connected()
+assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
+end
+connected()
+local data={}
+for _,n in ipairs(grids) do data[n]={list=extras.gridList(n)} end
+if box then data[box]={list=extras.gridList(box)} end
+data[buffer]={list=extras.gridList(buffer)}
+if withSize then
+local size=pc(buffer,"size")
+assert(pos(size),buffer.." Invalid size")
+data[buffer].size=size
+end
+connected()
+return data
+end
 function extras.gridPulse(batch,relay,buffer,revision,grids)
 local function connected()
 assert(extras.gridConnected(relay,buffer,grids) and not next(ds),"Crafter network changed: check relay, buffer and connected crafters")
 end
 local function snapshot()
-local data={}
-for _,n in ipairs(grids) do data[n]={list=extras.gridList(n)} end
-data[buffer]={list=extras.gridList(buffer)}
-return data
+assert(not next(ds),"Controller requires recovery")
+assert(not qt[buffer],"Craft buffer quarantined: "..buffer)
+for _,n in ipairs(grids) do assert(not qt[n],"Crafter quarantined: "..n) end
+return extras.gridSnapshot(relay,buffer,grids)
 end
 local function checkEmpty(d)
 for _,n in ipairs(grids) do assert(not next(d[n].list),"Clear crafter "..n) end
 end
-connected()
+-- The first read may fail on a server just as a post-craft read can.
+local initial=extras.gridSettle(snapshot)
+assert(not next(initial[buffer].list),"Clear shared output buffer")
+checkEmpty(initial)
 -- One item per occupied cell prevents auto-balancing and partial second
 -- recipes on the next edge. Keep each ingredient's original reservation.
 local stage,expected,outputs={},{},{}
@@ -2262,19 +2313,28 @@ end
 end
 assert(next(cells),"No grid ingredients")
 end
-local results=mv(stage,"i")
+-- From this point only a verified rollback or a verified drain can mark
+-- this batch clean. Never quarantine jobs which have not moved anything.
+for _,g in ipairs(batch) do g.clean=false end
+local results=mv(stage,"i",true)
 local checked,err=pcall(function()
 assert(not results.error,results.error)
 for i,x in ipairs(stage) do assert(results[i]==1,"Ingredient refused by "..x[3]) end
-local d=extras.gridSettle(snapshot)
+local complete=false
+extras.gridSettle(snapshot,function(d)
 assert(not next(d[buffer].list),"Clear shared output buffer")
+complete=true
 for _,n in ipairs(grids) do
 local items,cells=d[n].list,expected[n] or {}
-for s in pairs(items) do assert(cells[s],"Unexpected item in "..n.." slot "..s) end
-for s,x in pairs(cells) do
-local v=items[s];assert(v and v.name==x[6] and v.count==1 and (not x.expectNBT or x.nbt==v.nbt),"Check "..n.." slot "..s)
+for s,v in pairs(items) do
+local x=cells[s]
+assert(x and v.name==x[6] and v.count==1 and (not x.expectNBT or x.nbt==v.nbt),"Unexpected item in "..n.." slot "..s)
 end
+for s in pairs(cells) do if not items[s] then complete=false end end
 end
+return complete
+end,function()for _,g in ipairs(batch) do if g.j.stop then return true end end end)
+assert(complete,"Crafter staging did not settle")
 connected()
 for _,g in ipairs(batch) do assert(not g.j.stop,"Cancelled before pulse") end
 end)
@@ -2283,9 +2343,20 @@ local back={}
 for i,x in ipairs(stage) do if results[i]==1 then
 back[#back+1]={x[3],x[4],x[1],x[2],1,x[6],expectNBT=x.expectNBT,nbt=x.nbt}
 end end
-local undone=mv(back,"restore")
+local undone=mv(back,"restore",true)
 local clean=not (results.error or undone.error)
 for i in ipairs(back) do if undone[i]~=1 then clean=false end end
+if clean then
+local ok,data=pcall(extras.gridSettle,snapshot,function(d)
+if next(d[buffer].list) then return false end
+for _,n in ipairs(grids) do if next(d[n].list) then return false end end
+return true
+end)
+if not ok then clean=false else
+if next(data[buffer].list) then clean=false end
+for _,n in ipairs(grids) do if next(data[n].list) then clean=false end end
+end
+end
 for _,g in ipairs(batch) do g.clean=clean end
 error(err,0)
 end
@@ -2293,12 +2364,7 @@ end
 -- craft later; the observation loop waits for the actual output.
 extras.power(relay,true);sleep(.10);extras.power(relay,false)
 local stock,settled
-local data=extras.gridSettle(function()
-connected()
-local d=snapshot()
-connected()
-return d
-end,function(data)
+local data=extras.gridSettle(snapshot,function(data)
 stock={}
 local totals,complete={},true
 for s,x in pairs(data[buffer].list) do
@@ -2313,6 +2379,15 @@ return complete
 end)
 assert(settled,"Crafter or buffer did not settle. Check wiring, slots and outputs.")
 checkEmpty(data)
+local details=extras.gridSettle(function()
+local d={}
+for slot,item in pairs(data[buffer].list) do
+local detail=pc(buffer,"getItemDetail",slot)
+assert(type(detail)=="table" and detail.name==item.name and detail.count==item.count and detail.nbt==item.nbt,buffer.." output detail unavailable or changed")
+d[slot]=detail
+end
+return d
+end)
 local moves,credited={},{}
 for _,g in ipairs(batch) do
 local old={};credited[g]=old;for i,a in pairs(g.receipts) do old[i]=a end
@@ -2322,7 +2397,7 @@ local amount=math.min(left,p[3]-(g.receipts[i] or 0))
 for _,x in ipairs(stock[z[5]]) do
 local a=math.min(amount,x.left)
 if a>0 then
-moves[#moves+1]={buffer,x.slot,p[1],p[2],a,z[5],g,i}
+moves[#moves+1]={buffer,x.slot,p[1],p[2],a,z[5],g,i,checked=details[x.slot],expectNBT=true,nbt=details[x.slot].nbt}
 amount=amount-a;left=left-a;x.left=x.left-a
 end
 if amount==0 then break end
@@ -2332,19 +2407,26 @@ end
 assert(left==0,"Buffer receipt exceeds reserved space")
 end
 for attempt=1,4 do
-local result=mv(moves,"o");local retry={}
+local result=mv(moves,"o",true);local retry={}
 for i,x in ipairs(moves) do
 local a=result[i] or 0;local receipts=x[7].receipts
 receipts[x[8]]=(receipts[x[8]] or 0)+a
-if a<x[5] then x[5]=x[5]-a;retry[#retry+1]=x end
+if a<x[5] then x[5]=x[5]-a;x.checked=nil;retry[#retry+1]=x end
 end
 assert(not result.error,result.error)
 if #retry==0 then
-local remaining=extras.gridSettle(function()return extras.gridList(buffer) end,function(items)return not next(items) end)
-if next(remaining) then
+local remaining=extras.gridSettle(snapshot,function(d)
+if next(d[buffer].list) then return false end
+for _,n in ipairs(grids) do if next(d[n].list) then return false end end
+return true
+end)
+local empty=not next(remaining[buffer].list)
+for _,n in ipairs(grids) do if next(remaining[n].list) then empty=false end end
+if not empty then
 for _,g in ipairs(batch) do g.receipts=credited[g] end
 error("Unexpected contents after draining "..buffer,0)
 end
+for _,g in ipairs(batch) do g.clean=true end
 return
 end
 assert(attempt<4,"Output refused. Check shared buffer and storage.")
@@ -2353,16 +2435,28 @@ end
 end
 function extras.gridRound()
 local queue=extras.gridQ;extras.gridQ={}
-local relay,buffer,rev,grids=extras.relay,cf.buffer,extras.gridRevision,extras.grids
+local relay,buffer,rev=extras.relay,cf.buffer,extras.gridRevision
+local grids
 local batch={}
+for _,g in ipairs(queue) do g.clean=true end
 local ok,why=pcall(function()
-assert(relay and buffer and #grids>0,"Crafter network unavailable")
+assert(relay and buffer,"Crafter network unavailable")
+grids=extras.gridSettle(function()
+local names,complete=extras.crafterNames()
+assert(complete and #names>0,"Crafter inventory metadata unavailable")
+local members={};for _,n in ipairs(names) do members[n]=true end
+for _,g in ipairs(queue) do assert(members[g.z[2]],"Crafter disconnected: "..g.z[2]) end
+return names
+end)
+assert(not qt[buffer],"Craft buffer quarantined: "..buffer)
+for _,n in ipairs(grids) do assert(not qt[n],"Crafter quarantined: "..n) end
 if extras.gridLow~=rev then
 extras.power(relay,false);sleep(.25);extras.gridLow=rev
 end
-local q=reads();q.inventory(buffer)
-for _,n in ipairs(grids) do q.add(n,"list") end
-local d=q.run()
+local d=extras.gridSettle(function()
+assert(not next(ds),"Controller requires recovery")
+return extras.gridSnapshot(relay,buffer,grids,nil,true)
+end)
 assert(not next(d[buffer].list),"Clear shared output buffer")
 for _,n in ipairs(grids) do assert(not next(d[n].list),"Clear crafter "..n) end
 local used,counts=0,{}
@@ -4610,10 +4704,16 @@ local occupied=false
 for _,i in ipairs(o[4]) do
 local r=o[2][i][1]
 for _,v in ipairs(available(r)) do for _,n in ipairs(v) do if n and lk[n] then occupied=true end end end
-if r[1][1]=="turtle" then for n in pairs(ts) do if lk[n] then occupied=true end end end
+if r[1][1]=="turtle" then
+for n in pairs(ts) do if lk[n] then occupied=true end end
+for _,n in ipairs(extras.grids) do if lk[n] then occupied=true end end
+end
 if occupied then break end
 end
-if occupied then o[13]=nil end;o[13]=o[13] or nt;if nt-o[13]>=(cf.idleTimeout or 10)*1000 then error({"machines",o[1][o[2][o[4][1]][2]][1],o[2][o[4][1]][1][1]},0) end
+if occupied then o[13]=nil end;o[13]=o[13] or nt;if nt-o[13]>=(cf.idleTimeout or 10)*1000 then
+local j=o[2][o[4][1]];local _,reason=extras.gridCount(j[1])
+error({"machines",o[1][j[2]][1],j[1][1],reason},0)
+end
 else o[13]=nil end
 if o[3]>0 and not next(o[7]) and #o[4]==0 then error({"cycle","No runnable work"},0) end
 if not o[14] and (cf.orderTimeout or 3600)>0 and o[3]>0 and nt-o[6]>=(cf.orderTimeout or 3600)*1000 then error("Order timed out",0) end
@@ -5016,7 +5116,8 @@ local names={}
 for n,v in pairs(ts) do if extras.turtleReady(n,v) and not extras.special(n) and v.sample then names[#names+1]=n end end
 table.sort(names)
 for _,n in ipairs(names) do local ok,items=pcall(pc,n,"list");if ok and type(items)=="table" and not next(items) then return n,false end end
-if extras.gridCount({{"turtle"},1,{}})>0 then return extras.grids[1],true end
+local count,_,grids=extras.gridCount({{"turtle"},1,{}})
+if count>0 then return grids[1],true end
 end
 function extras.device(s,n)
 local device,selected,cache,rev={},1
@@ -5050,20 +5151,16 @@ end
 -- Training on a vanilla-only network uses one empty grid, with every
 -- other crafter idle. The output is unknown, so no result is pre-credited.
 function extras.sampleGrid(s,box,grid,stop)
-local relay,buffer,grids=extras.relay,cf.buffer,extras.grids
-assert(extras.gridCount({{"turtle"},1,{}})>0 and grid,"Connect a relay and configure an empty buffer, or connect an idle crafting turtle")
+local relay,buffer=extras.relay,cf.buffer
+local count,reason,grids=extras.gridCount({{"turtle"},1,{}})
+assert(count>0 and grid,reason or "Connect a relay and configure an empty buffer, or connect an idle crafting turtle")
 local cells,spare=extras.center(box)
 local function inspect()
-assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
-local data={}
-for _,n in ipairs(grids) do data[n]=extras.gridList(n) end
-local source,products=extras.gridList(box),extras.gridList(buffer)
-assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
-for _,n in ipairs(grids) do if n~=grid then assert(not next(data[n]),"Clear "..n) end end
-return source,data[grid],products
+local data=extras.gridSnapshot(relay,buffer,grids,box)
+for _,n in ipairs(grids) do if n~=grid then assert(not next(data[n].list),"Clear "..n) end end
+return data[box].list,data[grid].list,data[buffer].list
 end
 extras.power(relay,false);sleep(.25)
-assert(extras.gridConnected(relay,buffer,grids),"Crafter network changed: check relay, buffer and connected crafters")
 local source,existing,old=extras.gridSettle(inspect,nil,stop)
 assert(not next(existing) and not next(old),"Empty the crafter and shared buffer first")
 local stage,pattern,inputs={}, {}, {}
