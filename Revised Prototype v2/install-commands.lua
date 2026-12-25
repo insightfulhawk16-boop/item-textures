@@ -403,3 +403,5 @@ for _,name in ipairs(needed) do
 end
 print("Commands installed. Run from /")
 print("Try peripheral help or scan help.")
+
+-- ddd
