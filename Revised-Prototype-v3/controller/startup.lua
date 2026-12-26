@@ -488,7 +488,7 @@ end
 local powered
 local function run(a)
 if a=="recover" then
-for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active"}) do if fs.exists(n) then fs.delete(n) end end
+for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active","grid-active.json"}) do if fs.exists(n) then fs.delete(n) end end
 end
 local rc=fs.exists("active")
 if rc then lg("Recovery required: startup recover") end
@@ -669,6 +669,9 @@ extras.stockTimers={}
 -- together, as can credits. Opposing moves wait only on the affected slot
 -- (or fluid), so a verification read cannot race a withdrawal.
 extras.writers={};extras.waiters={}
+-- Temporary depot stacks are physically in storage but still belong to
+-- a running order. They cannot be reserved as stock or output space.
+extras.depotSlots={};extras.depotReleased={}
 function extras.dequeue(j)
 for key in pairs(j.wants or {}) do
 local q=extras.waiters[key]
@@ -959,7 +962,7 @@ end
 end
 extras.observe()
 local function inflight()
-local h={}
+local h={revision=ioState.revision or 0}
 local function add(k,n,s,a)local x=ky(n,s,k);h[x]=(h[x] or 0)+a end
 for _,o in pairs(qs) do for _,j in ipairs(o[2]) do if j[9] then
 if j[14]=="o" then for _,x in ipairs(j[15]) do add(x[6],x[3],x[4],x[5]) end
@@ -968,7 +971,11 @@ end end end
 return h
 end
 local function avail(k,n,s,a,h)
-local x=ky(n,s,k);return math.max(0,a-(rs[x] or 0)-(h[x] or 0))
+local x=ky(n,s,k)
+-- A read may start before the reload and finish after its lock clears.
+-- Never spend a temporary stack from such a snapshot.
+if extras.depotSlots[x] or (extras.depotReleased[x] or 0)>(h.revision or 0) then return 0 end
+return math.max(0,a-(rs[x] or 0)-(h[x] or 0))
 end
 local function mk(k,n,s,a,t,h)
 if not allow(n,k,false) then return end
@@ -1056,7 +1063,7 @@ for pass=1,stackFirst and 2 or 1 do
 for i=1,b[2] do
 local x=ky(n,i,k);local z=h[x] or sp[x];local u=b[1][i]
 local used=(u and u.count or 0)+(z and z[2] or 0)
-if used<stack and (not stackFirst or (pass==1)==(z~=nil or u~=nil))
+if not extras.depotSlots[x] and used<stack and (not stackFirst or (pass==1)==(z~=nil or u~=nil))
 and (not z or z[1]==k) and (not u and not rs[x] or u and u.name==k and not u.nbt) then
 if not cl[x] then
 local q={}
@@ -1134,7 +1141,10 @@ local q=math.min(left,remaining);put(f.key,a[1],0,q);w[4][#w[4]+1]={a[1],0,q};le
 end
 end
 end
-if not preview then for x,z in pairs(h) do sp[x]={z[1],z[2]} end end
+if not preview then
+for x in pairs(h) do if extras.depotSlots[x] then return false,{"storage_capacity",h[x][1],h[x][3]} end end
+for x,z in pairs(h) do sp[x]={z[1],z[2]} end
+end
 return true
 end
 local function un(k,p)
@@ -1233,15 +1243,43 @@ local keep=extras.protected
 -- Independently taught copies of the same processing pattern may use
 -- different selectors. Share their providers, never their reservations.
 local P={cursor={},idle={}}
+function P.isDepot(name)
+    local base=name and name:gsub("_%d+$","")
+    return base=="create:depot" or base=="depot"
+end
 function P.interval()
     local seconds=tonumber(cf.machinePollInterval)
     if not seconds or seconds<=0 or seconds==math.huge then seconds=1 end
     return math.max(50,math.floor(seconds*1000+.5))
 end
-function P.choices(group)
-    if #group<2 then return group end
+-- A depot demonstration may have pressed a whole stack one piece at a
+-- time. Use a one-for-one copy for planning, keeping the saved pattern,
+-- its ID and any live input ceiling intact.
+function P.units(r,product)
+    local input=r[3][1]
+    if #r[3]~=1 or #input~=3 or input[2]~=1 or input[3]<=1
+       or #r[4]>0 or r[5]==0 then return r end
+    for _,name in ipairs(r[1]) do
+        if not P.isDepot(name) then return r end
+    end
+    -- The final sheet can occupy the main slot while all earlier
+    -- sheets are in an output buffer. The scanner records both stacks.
+    local amount=r[2]
+    for _,extra in ipairs(r[8] or {}) do
+        if extra[1]~=product or extra[3]==0 then return r end
+        amount=amount+extra[2]
+    end
+    if amount~=input[3] then return r end
+    local copy={table.unpack(r)}
+    copy[2]=1;copy[3]={{input[1],1,1}};copy[8]={}
+    if r[10] then copy[10]=r[10]*amount end
+    return copy
+end
+function P.choices(group,product)
+    if #group==1 then return {P.units(group[1],product)} end
     local rows,seen={},{}
-    for _,pattern in ipairs(group) do
+    for _,encoded in ipairs(group) do
+        local pattern=P.units(encoded,product)
         if pattern[1][1]=="turtle" then rows[#rows+1]=pattern
         else
             local key=textutils.serialiseJSON({pattern[2],pattern[3],pattern[4],pattern[5],
@@ -1391,6 +1429,15 @@ end
 
 local function partialPlan(k,a,stock,detail)
 local have,made,by,active,undo={},{},{},{},{}
+local unitGroups={}
+local function options(n)
+    if not unitGroups[n] then
+        local rows={}
+        for i,r in ipairs(db[n] or {}) do rows[i]=P.units(r,n) end
+        unitGroups[n]=rows
+    end
+    return unitGroups[n]
+end
 local unresolved={count=0}
 local visits,limited=0,false
 local budget=math.max(4096,(cf.limit or 4096)*4)
@@ -1454,7 +1501,7 @@ end
 
 local function useStock(n,q,depth,strictOnly)
 if q<=0 or depth>=64 or not step() then return q end
-local choices=db[n] or {};local eligible={}
+local choices=options(n);local eligible={}
 for _,r in ipairs(choices) do
 if not active[r] and not limited then
 local out=output(n,r);local batches=math.ceil(q/out)
@@ -1504,7 +1551,7 @@ if depth>=64 or not step() then limited=true;add(row(n),"missing",q);return end
 q=useStock(n,q,depth);if q<=0 then return end
 local best,score,kinds,blocked
 local mark=#undo
-local candidates=db[n] or {}
+local candidates=options(n)
 for _,r in ipairs(candidates) do
 if not active[r] and not limited then
 local batches=math.ceil(q/output(n,r))
@@ -1542,6 +1589,7 @@ local er,depth,tries=nil,0,0
 local it,ft,si,sf=it,ft,si,sf
 local ss=view.ss
 if not ss then
+view.depotRevision=ioState.revision or 0
 local q=reads()
 if view.seed then
 for n,row in pairs(view.seed) do
@@ -1574,6 +1622,7 @@ return view.online[v]
 end
 local sk,sl={},view.stack
 local ih=inflight()
+ih.revision=view.depotRevision or ih.revision
 for _,n in ipairs(si) do for s,v in pairs(ss[n][1]) do
 local prev=#t;mk(v.name,n,s,v.count,t,ih);if #t>prev then local p=t[#t][4][1];p.expectNBT=true;p.nbt=v.nbt end
 if not sk[v.name] or sk[v.name][3]<v.count then sk[v.name]={n,s,v.count} end
@@ -1766,7 +1815,7 @@ a=takeAvailable(k,a,s,b);if a==0 then return true end
 if not db[k] or #db[k]==0 then er={"ingredients",k,a};return false end
 if depth>=64 then er={"dependency_depth",k,a};return false end
 depth=depth+1
-pools[k]=pools[k] or P.choices(db[k])
+pools[k]=pools[k] or P.choices(db[k],k)
 local choices=pools[k]
 
 for _,r in ipairs(choices) do
@@ -1965,6 +2014,7 @@ if #r[1]~=1 or r[1][1]~="turtle" then return 0 end
 for _,x in ipairs(r[3]) do for i=3,#x,2 do if x[i]~=1 then return 0,"Vanilla crafter requires one item per recipe cell" end end end
 if not extras.relay or not peripheral.isPresent(extras.relay) then return 0,"No connected redstone relay" end
 if not cf.buffer then return 0,"Craft buffer not configured (peripheral set buffer)" end
+if fs.exists("grid-active.json") and not extras.gridInFlight then return 0,"Interrupted craft: restart controller to recover shared buffer" end
 if qt[cf.buffer] then return 0,"Craft buffer quarantined: "..cf.buffer end
 if not peripheral.isPresent(cf.buffer) then return 0,"Craft buffer disconnected: "..cf.buffer end
 -- Admission checks known membership, not a momentary inventory response.
@@ -2309,6 +2359,7 @@ function P.pattern(j,t,v)
         elseif not m.v[4] then return end
     end
     if (#r[3]>0 and not m.v[1]) or (#r[4]>0 and not m.v[3]) then return end
+    m.depot=P.isDepot(m.v[1]) and #m.order==1 and not m.v[3]
     return m
 end
 -- Assign an empty slot at most once. Prefer the learned layout, then spill
@@ -2316,7 +2367,8 @@ end
 function P.pack(m,now,groups)
     local slots={}
     local furnace=(m.v[1] or ""):gsub("_%d+$",""):match("([^:]+)$")
-    local single=furnace=="furnace" or furnace=="blast_furnace" or furnace=="smoker"
+    -- DepotItemHandler exposes one held stack and eight output buffers.
+    local single=furnace=="furnace" or furnace=="blast_furnace" or furnace=="smoker" or P.isDepot(m.v[1])
     local function capacity(group,slot)
         if (m.denied[group.key] or {})[slot] then return 0 end
         return math.min(group.limit,now.limit[slot] or 0)
@@ -2468,9 +2520,7 @@ function P.fed(m)
     for _,row in ipairs(m.order) do n=math.min(n,math.floor(row.sent/row.per)) end
     return n
 end
-function P.offer(m,now)
-    local fed=P.fed(m)
-    if fed==m.batches then return end
+function P.bestOffer(m,now,fed)
     -- Drain the previous send list before authorising a new multiplier.
     if m.goal>fed then
         local h=P.layout(m,now,m.goal)
@@ -2500,11 +2550,61 @@ function P.offer(m,now)
     end
     return best,lo
 end
-function P.prepare(j,v,t,now)
+function P.offer(m,now)
+    local fed=P.fed(m)
+    if fed==m.batches then return end
+    if not m.depot then return P.bestOffer(m,now,fed) end
+
+    -- After output receipts, any remaining buffer entry blocks a reload.
+    for s in pairs(now[1]) do if s~=1 then return end end
+    local row,b,held=m.order[1],m.stage,now[1][1]
+    local owned=row.sent
+    if m.head then
+        -- The identical order already on this press owns the first
+        -- outstanding sheets. Its delivered ingots can share the reload.
+        for _,p in ipairs(m.head[17][1][4]) do owned=owned+p[3] end
+    end
+    if held and (held.name~=row.key or held.count>owned) then return end
+    if row.sent==fed*row.per then m.goal=fed end
+    if b then
+        -- An intervening press may have created another gap while the
+        -- reload was blocked. Size the offer using all the old ingots,
+        -- including the portion already lifted into the storage cell.
+        local x=b.wait[1]
+        if held and held.nbt~=x.nbt then return end
+        local count=b.old+(held and held.count or 0)
+        if count>owned then return end
+        local item={name=row.key,nbt=x.nbt,count=count}
+        now={{item},size=now.size,limit=now.limit}
+    end
+    local h,goal=P.bestOffer(m,now,fed)
+    if not h then return end
+    h.held=held
+    if b then
+        -- The sources remain reserved until the depot actually accepts
+        -- the stack. Subtract the confirmed staged portion exactly once.
+        local staged={}
+        for _,x in ipairs(b.wait) do staged[x[8]]=x[5] end
+        h.staged={}
+        for i,x in ipairs(h) do
+            if (staged[x[8]] or 0)>x[5] then return end
+            h.staged[i]=staged[x[8]];staged[x[8]]=nil
+        end
+        if next(staged) then return end
+    end
+    return h,goal
+end
+function P.prepare(j,v,t,now,lead)
     if not now then return false end
     local m=P.pattern(j,t,v)
     if not m then return false end
     for i,n in ipairs(m.v) do if n and not now.valid[i] then return false end end
+    -- Only a controller-owned, one-for-one predecessor may share an
+    -- occupied depot. External stacks are left alone.
+    if m.depot and next(now[1]) then
+        if not lead or not lead.provider.depot or #j[17]~=1 or m.r[2]~=1 or m.order[1].per~=1 then return false end
+        m.head=lead
+    end
     for _,w in ipairs(j[17]) do
         if w[2]==0 and m.v[3]==m.v[4] and m.byName[t[w[1]][1]] then return false end
         if w[2]>0 and m.v[1]==m.v[2] and m.byName[t[w[1]][1]] and m.input[w[2]] then return false end
@@ -2675,6 +2775,13 @@ assert(next(cells),"No grid ingredients")
 end
 -- From this point only a verified rollback or a verified drain can mark
 -- this batch clean. Never quarantine jobs which have not moved anything.
+assert(not fs.exists("grid-active.json"),"Interrupted craft: restart controller to recover shared buffer")
+local inputs={}
+for _,x in ipairs(stage) do inputs[#inputs+1]={crafter=x[3],slot=x[4],name=x[6],nbt=x.nbt,expectNBT=x.expectNBT==true} end
+-- Write and read back BEFORE any inventory move or rising edge. A partial
+-- journal fails closed on reboot; it is never overwritten by another pulse.
+writeBytes("grid-active.json",textutils.serialiseJSON({version=1,relay=relay,buffer=buffer,grids=grids,inputs=inputs,outputs=outputs}))
+extras.gridInFlight=true
 for _,g in ipairs(batch) do g.clean=false end
 local results=mv(stage,"i",true)
 local stock,settled,data
@@ -2718,6 +2825,13 @@ end)
 if not checked then
     local low=pcall(extras.power,relay,false)
     local ok,clean=pcall(extras.undoGrid,stage,results,buffer)
+    if low and ok and clean then
+        local verified=pcall(function()
+            local d=snapshot();checkEmpty(d);assert(not next(d[buffer].list))
+            fs.delete("grid-active.json")
+        end)
+        clean=verified
+    end
     for _,g in ipairs(batch) do g.clean=low and ok and clean end
     error(err,0)
 end
@@ -2768,6 +2882,7 @@ if not empty then
 for _,g in ipairs(batch) do g.receipts=credited[g] end
 error("Unexpected contents after draining "..buffer,0)
 end
+fs.delete("grid-active.json")
 for _,g in ipairs(batch) do g.clean=true end
 return
 end
@@ -2812,6 +2927,7 @@ else assert(#batch>0,"Buffer too small for one craft") end
 end
 if #batch>0 then extras.gridPulse(batch,relay,buffer,rev,grids) end
 end)
+extras.gridInFlight=nil
 if not ok then
 if relay then pcall(extras.power,relay,false) end
 extras.gridLow=nil
@@ -2837,6 +2953,181 @@ if #extras.gridQ==0 then os.pullEvent("grid_ready") end
 if #extras.gridQ>0 then extras.gridRound() end
 end
 end
+-- Create's normal depot refuses an insertion while either its held
+-- stack or a processing output is present. Build a single stack in a
+-- locked storage cell. Keep the transfer worker responsible for all
+-- receipts, including a press completing between the read and the lift.
+function P.dropStage(m)
+    local b=m.stage
+    if not b then return end
+    extras.depotSlots[b.key]=nil
+    extras.depotReleased[b.key]=ioState.revision or 0
+    extras.release(b)
+    m.stage=nil
+end
+-- Staged inputs are already in network storage. Confirm that balance
+-- before counting the lifted portion as returned on cancellation.
+function P.refundStage(m,parent)
+    local b=m.stage
+    if not b then return 0 end
+    if m.uncertain then return 0 end
+    local total=b.old
+    local back={}
+    for _,x in ipairs(b.wait) do
+        total=total+x[5]
+        local key=ky(x[1],x[2],x[6])
+        if not extras.writers[key] and not extras.waiters[key] and not sp[key]
+           and allow(x[1],x[6],true) then
+            back[#back+1]={b.n,b.s,x[1],x[2],x[5],x[6],expectNBT=true,nbt=x.nbt}
+        end
+    end
+    if total>0 then
+        local item=pc(b.n,"getItemDetail",b.s)
+        local first=b.wait[1]
+        assert(item and item.name==first[6] and item.nbt==first.nbt and item.count==total,
+               "Cannot verify staged depot items")
+        if parent and b.old>m.order[1].sent then
+            -- A cancelled follower may have lifted the leading order's
+            -- stock before the depot refused the combined stack.
+            local n=b.old-m.order[1].sent
+            local receipt=mv({{b.n,b.s,m.v[1],1,n,first[6],expectNBT=true,nbt=first.nbt}},"i")
+            assert(receipt[1]==n,"Unable to restore leading depot order")
+            b.old=b.old-n
+        end
+        if #back>0 then
+            local receipt=mv(back,"restore")
+            assert(not receipt.unknown,"Unconfirmed depot refund")
+        end
+    end
+    return b.old
+end
+function P.stageSlot(m,x,total)
+    local key=x[6]
+    local function free(n,s)
+        local id=ky(n,s,key)
+        return not (isBox(n) or ts[n] or lk[n] or n==tn or rs[id] or sp[id]
+            or extras.writers[id] or extras.waiters[id] or (m.filtered and m.filtered[id])
+            or keep(m.r,m.v,n,s)) and allow(n,key,true,true)
+    end
+    local function take(n,s)
+        if not free(n,s) then return end
+        local ok,lim=pcall(pc,n,"getItemLimit",s)
+        if not ok or not lim or lim<total then return end
+        local valid,item=pcall(pc,n,"getItemDetail",s)
+        if not valid or item or not free(n,s) then return end
+        -- No yield between the last check and the exclusive claim.
+        local b={n=n,s=s,key=ky(n,s,key),old=0,wait={},[7]=os.epoch("utc")}
+        if not extras.claim(b,{{n,s,n,s,total,key}}) then extras.release(b);return end
+        extras.depotSlots[b.key]=true
+        m.stage=b;m.lastCell={n,s}
+        return b
+    end
+    -- A stack consumed by the initial load usually left a usable cell.
+    local last=m.lastCell or m.history[1] and {m.history[1][3],m.history[1][4]}
+    if last then
+        local b=take(last[1],last[2])
+        if b then return b end
+    end
+    for _,n in ipairs(it) do
+        if allow(n,key,true,true) then
+            local q=reads();q.inventory(n)
+            local d=q.run(true)[n]
+            if d and d.size and d.list then
+                for s=1,d.size do
+                    if not d.list[s] and free(n,s) then
+                        local b=take(n,s)
+                        if b then return b end
+                    end
+                end
+            end
+        end
+    end
+    m.filtered=nil
+end
+function P.depotTransfer(j,h)
+    local m=j.provider
+    local first=h[1]
+    local name,kind,nbt=first[3],first[6],first.nbt
+    local result={}
+    for i=1,#h do result[i]=0 end
+    if j.stop then return result end
+    local b,held=m.stage,h.held
+    -- On versions that allow a merge, use the ordinary direct path.
+    if not b and #h==1 and (not held or not m.noMerge) then
+        local direct=mv(h,"i")
+        if direct.error or direct[1]~=0 or not held then return direct end
+        m.noMerge=true
+    end
+    local total=(held and held.count or 0)+(b and b.old or 0)
+    local add,indices={},{}
+    for i,x in ipairs(h) do
+        assert(x[4]==1 and x[6]==kind and x.nbt==nbt,"Mixed depot stack")
+        total=total+x[5]
+        local needed=x[5]-(h.staged and h.staged[i] or 0)
+        if needed>0 then indices[i]=#add+1;add[#add+1]={x[1],x[2],false,0,needed,kind,expectNBT=true,nbt=nbt} end
+    end
+    b=b or P.stageSlot(m,first,total)
+    if not b then
+        -- Never take the existing stack unless storage is available.
+        if not held and not j.stop then return mv(h,"i") end
+        return result
+    end
+    if j.stop then return result end
+    for _,x in ipairs(add) do x[3]=b.n;x[4]=b.s end
+    local fresh=mv(add,"o")
+    if fresh.error then error(fresh.error,0) end
+    local parts={}
+    b.wait={}
+    for i,x in ipairs(h) do
+        local staged=(h.staged and h.staged[i] or 0)+(indices[i] and fresh[indices[i]] or 0)
+        if staged>0 then
+            local part={table.unpack(x)}
+            part[5]=staged;part.expectNBT=true;part.nbt=nbt
+            b.wait[#b.wait+1]=part;parts[#parts+1]=i
+        end
+    end
+    if #b.wait==0 then
+        -- Storage filters need not appear in getItemLimit().
+        m.filtered=m.filtered or {};m.filtered[b.key]=true
+        P.dropStage(m);m.lastCell=nil
+        if not held and not j.stop then return mv(h,"i") end
+        return result
+    end
+    if j.stop then return result end
+    if held then
+        -- Seed with the new inputs first. Even if the last ingot
+        -- turns into a sheet mid-call, it cannot join this stack.
+        local lift=mv({{name,1,b.n,b.s,held.count,kind,expectNBT=true,nbt=nbt}},"bus")
+        if lift.error then error(lift.error,0) end
+        b.old=b.old+lift[1]
+    end
+    if j.stop then return result end
+    local amount=b.old
+    for _,x in ipairs(b.wait) do amount=amount+x[5] end
+    local stack=pc(b.n,"getItemDetail",b.s)
+    assert(stack and stack.name==kind and stack.nbt==nbt and stack.count==amount,"Depot staging stack changed")
+    local reload=mv({{b.n,b.s,name,1,amount,kind,expectNBT=true,nbt=nbt,checked=stack}},"i")
+    if reload.error then error(reload.error,0) end
+    -- Re-seated ingots already belong to this order. Only new units
+    -- reduce its source reservations or increase its output allowance.
+    local n=reload[1]
+    local old=math.min(b.old,n);b.old=b.old-old;n=n-old
+    local wait={}
+    for i,x in ipairs(b.wait) do
+        local moved=math.min(x[5],n);n=n-moved
+        result[parts[i]]=moved
+        if moved<x[5] then
+            local left={table.unpack(x)}
+            left[5]=x[5]-moved;left.expectNBT=true;left.nbt=nbt
+            wait[#wait+1]=left
+        end
+    end
+    -- A late sheet can block re-insertion. Keep the exact confirmed
+    -- balance under the same lock and drain output on the next poll.
+    b.wait=wait
+    if #wait==0 then P.dropStage(m) end
+    return result
+end
 function extras.dispatch(j)
 local z=j.pending
 if not extras.claim(j,j[15],z[9]) then
@@ -2857,7 +3148,9 @@ if cf.profileTransfers then lg("PROFILE dispatch "..j[9].." queue="..(j[19]-(j.q
 local ok,e=pcall(m.transmit,1821,1820,z)
 if not ok then j[10]=0;j[18]=tostring(e);extras.release(j) end
 else
-j[20]=nil;cm[#cm+1]={j[9],j[15],j[14],j};if #cm==1 then os.queueEvent("transfer") end
+local phase=j[14]
+if phase=="i" and j.provider and j.provider.depot then phase="depot" end
+j[20]=nil;cm[#cm+1]={j[9],j[15],phase,j};if #cm==1 then os.queueEvent("transfer") end
 end
 return true
 end
@@ -2890,6 +3183,17 @@ x.offset=#moves;x.skip=x[4].stop and phase=="i"
 if not x.skip then for _,move in ipairs(x[2]) do moves[#moves+1]=move end end
 jobs[#jobs+1]=x
 until not cm[1] or cm[1][3]~=phase or #moves+#cm[1][2]>64 or #jobs>=64
+if phase=="depot" then
+local calls={}
+for _,x in ipairs(jobs) do
+calls[#calls+1]=function()
+    local ok,result=pcall(P.depotTransfer,x[4],x[2])
+    extras.release(x[4]);aq[#aq+1]={x[1],ok,result}
+    if #aq==1 then os.queueEvent("schedule") end
+end
+end
+pj(calls)
+else
 local ok,result=pcall(mv,moves,phase)
 for _,x in ipairs(jobs) do
 local receipt={}
@@ -2902,6 +3206,7 @@ end
 end
 extras.release(x[4]);aq[#aq+1]={x[1],ok,ok and receipt or result}
 if #aq==1 then os.queueEvent("schedule") end
+end
 end
 end
 end
@@ -2928,13 +3233,14 @@ function P.inputReceipt(j,result,nt)
             if result.unknown then m.uncertain=true end
         elseif amount>0 then
             P.remember(m,x,amount);j[7]=nt;j.fed=true
-        elseif x[4]>0 then
+        elseif x[4]>0 and not m.depot then
             -- A machine may expose non-insertable upgrade or output slots.
             -- Try another slot for this item on the next observation.
             local skip=m.denied[x[6]] or {};m.denied[x[6]]=skip;skip[x[4]]=true
         end
     end
-    m.due=nt+P.interval()
+    -- Keep the original observation deadline across a multi-call reload.
+    if not m.depot or not m.due then m.due=nt+P.interval() end
 end
 function P.complete(j)
     if P.fed(j.provider)<j[12] then return false end
@@ -3022,7 +3328,7 @@ function P.follow(o,j,choices)
         if a and a.open and a.r[11]==id and not lead.stop and not lead[9]
             and not a.tail and not a.head and P.id(lead[6])==P.id(v) then
             local parent=qs[a.owner]
-            if parent and not parent[10] and not parent[14] and P.prepare(j,v,o[1],a.open) then
+            if parent and not parent[10] and not parent[14] and P.prepare(j,v,o[1],a.open,lead) then
                 a.tail=j;a.open=nil
                 j.provider.head=lead
                 j.provider.base=a.base
@@ -3107,7 +3413,9 @@ function P.drive(o,j,nt)
 end
 local function start(o,j,v)
 local r,t=j[1],o[1]
-if not o[9] then local f=assert(fs.open("active","w"));f.close();o[9]=true end
+-- Grid pulses have their own durable journal. Mixed orders still require
+-- legacy recovery as soon as a processing machine or turtle starts.
+if not v.vanilla and not o[9] then local f=assert(fs.open("active","w"));f.close();o[9]=true end
 if not j.provider or not j.provider.head then
     for _,n in ipairs(v) do if n then lk[n]=j end end
 end
@@ -3305,9 +3613,10 @@ end
 -- A provider never owns pre-existing contents. Return only confirmed
 -- inputs above the baseline, to the original source slot or tank. If a
 -- peripheral refuses extraction or a write is uncertain, keep it isolated.
-function extras.returnUnused(o,j)
+function extras.returnUnused(o,j,parent)
     local m=j.provider
     if not m or j[9] or j.writing then return false end
+    local parked=P.refundStage(m,parent)
     if #m.history==0 then return not m.uncertain end
     local now=P.read(m.v)
     local completed,consistent=nil,not m.uncertain
@@ -3321,6 +3630,10 @@ function extras.returnUnused(o,j)
     local pending,available,back={},{},{}
     for name,row in pairs(m.byName) do
         pending[name]=math.max(0,row.sent-row.per*(completed or 0))
+        if m.depot then
+            if parked>pending[name] then consistent=false end
+            pending[name]=math.max(0,pending[name]-parked)
+        end
     end
     for i=#m.history,1,-1 do
         local x=m.history[i];local slot,key=x[2],x[6]
@@ -3404,7 +3717,8 @@ for _,j in ipairs(o[2]) do
 if j[9] then tx[j[9]]=nil end
 if j[5]==1 and j.provider then
     local parent=P.detach(j)
-    local checked,recovered=pcall(extras.returnUnused,o,j)
+    local checked,recovered=pcall(extras.returnUnused,o,j,parent)
+    P.dropStage(j.provider)
     if not (checked and recovered) then
         if parent then
             parent.uncertain=true
@@ -4134,8 +4448,8 @@ local ok,e=extras.ioSave(data);if not ok then return false,e end;return true,leg
 end
 return false,{"command"}
 end
-function extras.importItems(src,policy)
-if not extras.ioValid(src) then return 0 end
+function extras.importItems(src,policy,gridRecovery)
+if not gridRecovery and not extras.ioValid(src) then return 0 end
 local listed={};for _,k in ipairs(policy.partition or {}) do listed[k]=true end
 local source=pc(src,"list");local rows={};for sl,v in pairs(source) do
 if v.count>0 and ((policy.mode=="whitelist" and listed[v.name]) or (policy.mode=="blacklist" and not listed[v.name])) then rows[#rows+1]={slot=sl,name=v.name,count=v.count,nbt=v.nbt} end
@@ -4188,7 +4502,7 @@ if left<=0 or #jobs>=128 then break end
 end
 end
 end
-local result=mv(jobs,"bus");local moved=0
+local result=mv(jobs,gridRecovery and "o" or "bus");local moved=0
 for i=1,#jobs do moved=moved+(result[i] or 0) end
 if result.error then error(result.error,0) end
 return moved
@@ -6235,6 +6549,75 @@ end
 sleep(0.5)
 end
 end
+-- Recover only an interrupted vanilla pulse, before accepting requests or
+-- allowing another edge. Never resume the lost order or replay its moves.
+function extras.recoverGrid()
+    if not fs.exists("grid-active.json") then return end
+    if next(ds) then lg("Grid recovery deferred: other interrupted work requires manual inspection");return end
+    local ok,why=pcall(function()
+        local j=textutils.unserialiseJSON(readBytes("grid-active.json"),{parse_empty_array=false})
+        assert(type(j)=="table" and j.version==1 and type(j.grids)=="table" and #j.grids>0 and type(j.inputs)=="table" and type(j.outputs)=="table","Unreadable grid recovery journal")
+        local relay,buffer,grids=j.relay,j.buffer,j.grids
+        assert(relay and extras.relay==relay and peripheral.isPresent(relay),"Recovery relay changed or disconnected")
+        extras.power(relay,false)
+        sleep(.25)
+        local function low()
+            for _,method in ipairs(peripheral.getMethods(relay) or {}) do
+                if method=="getOutput" then
+                    for _,side in ipairs({"top","bottom","left","right","front","back"}) do assert(pc(relay,"getOutput",side)==false,"Recovery relay still powered") end
+                    break
+                end
+            end
+        end
+        low()
+        assert(extras.gridConnected(relay,buffer,grids),"Recovery topology changed: reconnect original relay, buffer and crafters")
+        local expected={}
+        for _,n in ipairs(grids) do expected[n]={} end
+        for _,x in ipairs(j.inputs) do
+            assert(expected[x.crafter] and pos(x.slot) and type(x.name)=="string","Invalid recovery input")
+            expected[x.crafter][x.slot]=x
+        end
+        local function snapshot()
+            local d=extras.gridSnapshot(relay,buffer,grids)
+            local totals={}
+            for _,x in pairs(d[buffer].list) do
+                totals[x.name]=(totals[x.name] or 0)+x.count
+                assert(type(j.outputs[x.name])=="number" and totals[x.name]<=j.outputs[x.name],"Unexpected recovery buffer item: "..x.name)
+            end
+            for _,n in ipairs(grids) do for slot,x in pairs(d[n].list) do
+                local e=expected[n][slot]
+                assert(e and x.name==e.name and x.count==1 and (not e.expectNBT or x.nbt==e.nbt),"Unexpected recovery item in "..n)
+            end end
+            return d
+        end
+        local d=snapshot()
+        local sources={buffer};for _,n in ipairs(grids) do sources[#sources+1]=n end
+        for _,n in ipairs(sources) do
+            while next(d[n].list) do
+                local moved=extras.importItems(n,{mode="blacklist",partition={}},true)
+                d=snapshot()
+                assert(moved>0 or not next(d[n].list),"No eligible storage space for recovery from "..n)
+            end
+        end
+        -- Allow pending block updates to settle; do not clear the marker on
+        -- the first empty observation alone. A late item is left for recovery.
+        sleep(.25);low();d=snapshot()
+        for _,n in ipairs(sources) do assert(not next(d[n].list),"Recovery inventory still occupied: "..n) end
+        -- These endpoints were all unquarantined before this pulse. Preserve
+        -- unrelated quarantine entries (including any uncertain storage).
+        local clean={};for n,reason in pairs(qt) do clean[n]=reason end
+        for _,n in ipairs(sources) do clean[n]=nil end
+        wr("quarantine.json",clean)
+        for _,n in ipairs(sources) do qt[n]=nil;invalidate(n) end
+        fs.delete("grid-active.json")
+        lg("Interrupted vanilla craft recovered to storage; submit the remaining work again")
+    end)
+    if not ok then
+        ds.gridRecovery=true;rc=true
+        lg("Grid recovery stopped: "..tostring(why)..". Inspect inventories or restore storage/connectivity and restart.")
+    end
+end
+extras.recoverGrid()
 local h={rx,loop,ui,extras.capacityWorker};h[#h+1]=extras.scanWorker;h[#h+1]=extras.gridWorker;h[#h+1]=extras.stockWorker;h[#h+1]=extras.watchdog;for i=1,math.min(32,math.max(1,cf.transferWorkers or 16)) do h[#h+1]=worker end
 parallel.waitForAny(table.unpack(h))
 end
