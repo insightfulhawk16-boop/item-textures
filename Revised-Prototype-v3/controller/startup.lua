@@ -81,7 +81,7 @@ local function free(p)
 if fs.isReadOnly(p) then return 0 end
 local a=fs.getFreeSpace(p);return type(a)=="number" and a or a=="unlimited" and math.huge or 0
 end
-local function reserve()return math.max(16384,fs.exists("work.json") and fs.getSize("work.json")+8192 or 0,#textutils.serialiseJSON(ix or {})+4096,fs.exists("network.json") and fs.getSize("network.json")+4096 or 0) end
+local function reserve()return math.max(16384,#textutils.serialiseJSON(ix or {})+4096,fs.exists("network.json") and fs.getSize("network.json")+4096 or 0) end
 local function usable(v)return math.max(0,free(v[2])-(v[1]==false and reserve() or 0)-512) end
 local function room(n)
 if free("")<reserve() then return false end
@@ -488,7 +488,7 @@ end
 local powered
 local function run(a)
 if a=="recover" then
-for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active","active.tmp","active.bak","grid-active.json","work.json","work.json.bak","work.json.tmp"}) do if fs.exists(n) then fs.delete(n) end end
+for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active","active.tmp","active.bak","grid-active.json"}) do if fs.exists(n) then fs.delete(n) end end
 end
 local rc=fs.exists("active") or fs.exists("active.tmp") or fs.exists("active.bak")
 local cf=rd("network.json",'{"itemContainers":{},"fluidContainers":{},"machines":{},"cap":{},"stack":{},"machinePollInterval":1,"timeout":300,"orderTimeout":3600,"limit":4096,"maxQueues":4,"maxPending":128,"diskDrives":{}}')
@@ -606,9 +606,15 @@ end
 local mn,lk,rs,qs,ts,ds={},{},{},{},{},{}
 if rc then ds.recovery=true end
 local qt=rd("quarantine.json","{}")
+-- Restart holds are temporary and already covered by the active list.
+function ioState.saveHolds(holds)
+    local saved={}
+    for n,why in pairs(holds) do if why~="cleanup" then saved[n]=why end end
+    wr("quarantine.json",saved)
+end
 function ioState.uncertain(a,b)
 for _,n in ipairs({a,b}) do qt[n]="unconfirmed transfer";invalidate(n) end
-if not pcall(wr,"quarantine.json",qt) then ds.recovery=true;rc=true end
+if not pcall(ioState.saveHolds,qt) then ds.recovery=true;rc=true end
 end
 local se,rr={},{}
 local cq,aq,cm={},{},{}
@@ -1315,7 +1321,6 @@ function P.isolate(n,reason,m)
         end end
         P.conditions[n]=c
     end
-    P.changed=true
 end
 function P.diagnose(r,k,reason)
     local seen={}
@@ -2379,9 +2384,9 @@ function P.lower(base,now)
         for k,b in pairs(base[i]) do
             local x=now[i][k]
             if i<=2 then
-                if not P.same(b,x) then base[i][k]=nil;P.changed=true
-                elseif x.count<b.count then b.count=x.count;P.changed=true end
-            elseif (x or 0)<b then base[i][k]=x or 0;P.changed=true end
+                if not P.same(b,x) then base[i][k]=nil
+                elseif x.count<b.count then b.count=x.count end
+            elseif (x or 0)<b then base[i][k]=x or 0 end
         end
     end
 end
@@ -2796,7 +2801,6 @@ function extras.gridEnd(g,ok,why,clean)
 local j=g.j
 if j[10]~=nil then return end
 j[10]=ok and 1 or 0;j[18]=why;j.recovered=clean
-if ok and j[9] then j.confirmed=true;P.saveWork() end
 if not ok then j.workerReceipts=g.receipts end
 os.queueEvent("schedule")
 end
@@ -2845,6 +2849,19 @@ end
 connected()
 return data
 end
+-- A shared pulse needs its original relay and buffer. Keep the same
+-- marker across consecutive rounds on the same set of active crafters.
+function P.gridMark(relay,buffer,names)
+    table.sort(names)
+    local key=relay.."\0"..buffer.."\0"..table.concat(names,"\0")
+    if extras.gridInFlight==key then return end
+    assert(extras.gridInFlight or not fs.exists("grid-active.json"),"Shared grid awaiting cleanup")
+    writeBytes("grid-active.json",textutils.serialiseJSON({relay=relay,buffer=buffer,grids=names}))
+    extras.gridInFlight=key
+end
+function P.gridClear()
+    fs.delete("grid-active.json");extras.gridInFlight=nil
+end
 function extras.gridPulse(batch,relay,buffer,revision,grids)
 local function connected()
 assert(extras.gridConnected(relay,buffer,grids) and not next(ds),"Crafter network changed: check relay, buffer and connected crafters")
@@ -2880,13 +2897,9 @@ assert(next(cells),"No grid ingredients")
 end
 -- From this point only a verified rollback or a verified drain can mark
 -- this batch clean. Never quarantine jobs which have not moved anything.
-assert(not fs.exists("grid-active.json"),"Interrupted craft: awaiting automatic recovery of shared buffer")
-local inputs={}
-for _,x in ipairs(stage) do inputs[#inputs+1]={crafter=x[3],slot=x[4],name=x[6],nbt=x.nbt,expectNBT=x.expectNBT==true} end
--- Write and read back BEFORE any inventory move or rising edge. A partial
--- journal fails closed on reboot; it is never overwritten by another pulse.
-writeBytes("grid-active.json",textutils.serialiseJSON({version=1,relay=relay,buffer=buffer,grids=grids,inputs=inputs,outputs=outputs}))
-extras.gridInFlight=true
+local active={}
+for n in pairs(expected) do active[#active+1]=n end
+P.gridMark(relay,buffer,active)
 for _,g in ipairs(batch) do g.clean=false end
 local results=mv(stage,"i",true)
 local stock,settled,data
@@ -2933,7 +2946,7 @@ if not checked then
     if low and ok and clean then
         local verified=pcall(function()
             local d=snapshot();checkEmpty(d);assert(not next(d[buffer].list))
-            fs.delete("grid-active.json")
+            P.gridClear()
         end)
         clean=verified
     end
@@ -2987,7 +3000,6 @@ if not empty then
 for _,g in ipairs(batch) do g.receipts=credited[g] end
 error("Unexpected contents after draining "..buffer,0)
 end
-fs.delete("grid-active.json")
 for _,g in ipairs(batch) do g.clean=true end
 return
 end
@@ -3032,8 +3044,8 @@ else assert(#batch>0,"Buffer too small for one craft") end
 end
 if #batch>0 then extras.gridPulse(batch,relay,buffer,rev,grids) end
 end)
-extras.gridInFlight=nil
 if not ok then
+extras.gridInFlight=nil
 if relay then pcall(extras.power,relay,false) end
 extras.gridLow=nil
 for _,g in ipairs(queue) do extras.gridEnd(g,false,tostring(why),g.clean) end
@@ -3051,6 +3063,7 @@ end
 local picked={};for _,g in ipairs(batch) do picked[g]=true end
 for _,g in ipairs(queue) do if not picked[g] and g.j[10]==nil then extras.gridQ[#extras.gridQ+1]=g end end
 for _,g in ipairs(nextRound) do extras.gridQ[#extras.gridQ+1]=g end
+if #nextRound==0 and extras.gridInFlight then P.gridClear() end
 end
 function extras.gridWorker()
 while true do
@@ -3275,11 +3288,6 @@ for _,p in ipairs(z[9]) do tr({z[2],z[7],p[1],p[2],p[3],z[5]}) end
 end
 if ph=="b" then z[10]=se[z[2]] end
 j.pending=z
-j.confirmed=nil
-if not P.saveWork() then
-    j.notSent=true;j.pending=nil;j[10]=0;j[18]="Could not save transfer intent. Check controller disk space."
-    return
-end
 extras.dispatch(j)
 end
 local function worker()
@@ -3298,7 +3306,6 @@ local calls={}
 for _,x in ipairs(jobs) do
 calls[#calls+1]=function()
     local ok,result=pcall(P.depotTransfer,x[4],x[2])
-    P.record(x[4],ok,result)
     extras.release(x[4]);aq[#aq+1]={x[1],ok,result}
     if #aq==1 then os.queueEvent("schedule") end
 end
@@ -3306,7 +3313,6 @@ end
 pj(calls)
 else
 local ok,result=pcall(mv,moves,phase)
-local recorded=false
 for _,x in ipairs(jobs) do
 local receipt={}
 if ok and not x.skip then
@@ -3316,11 +3322,9 @@ if result.errors and result.errors[at] then receipt.error=receipt.error or resul
 if result.unknown and result.unknown[at] then receipt.unknown=true end
 end
 end
-if P.record(x[4],ok,receipt,true) then recorded=true end
 extras.release(x[4]);aq[#aq+1]={x[1],ok,ok and receipt or result}
 if #aq==1 then os.queueEvent("schedule") end
 end
-if recorded then P.saveWork() end
 end
 end
 end
@@ -3541,9 +3545,39 @@ function P.drive(o,j,nt)
     end
     return false
 end
+-- A running machine owns its ports until its final user releases them.
+-- Only names go to disk. No order, stack, reservation or transfer history.
+P.active={};P.pending={}
+function P.saveActive()
+    if next(P.active) then wr("active",P.active) end
+    if fs.exists("active.bak") then fs.delete("active.bak") end
+    if not next(P.active) and fs.exists("active") then fs.delete("active") end
+end
+function P.track(v)
+    local id=assert(v[1] or v[2] or v[3] or v[4])
+    if P.active[id] then return id end
+    P.active[id]={v[1],v[2],v[3],v[4]}
+    local ok,e=pcall(P.saveActive)
+    if not ok then
+        P.active[id]=nil
+        if fs.exists("active.tmp") then pcall(fs.delete,"active.tmp") end
+        error("Cannot record active machine: "..tostring(e),0)
+    end
+    return id
+end
+function P.releaseActive()
+    local ok,e=pcall(P.saveActive)
+    if not ok and not P.retrySave then lg("Cannot update active machines: "..tostring(e)) end
+    P.retrySave=not ok
+end
+function P.untrack(id)
+    if not id or lk[id] or not P.active[id] then return end
+    P.active[id]=nil
+    P.releaseActive()
+end
 local function start(o,j,v)
 local r,t=j[1],o[1]
--- send() records the order before the first physical transfer.
+if not v.vanilla then j.activePort=P.track(j.provider and j.provider.v or v) end
 if not j.provider or not j.provider.head then
     for _,n in ipairs(v) do if n then lk[n]=j end end
 end
@@ -3591,7 +3625,6 @@ end
 -- A started worker owns its receipt until it has drained its parallel calls.
 end
 function extras.account(o,j,nt,stopping)
-j.accounting=true;j.confirmed=nil;P.changed=true
 if j[14]=="b" then
 for _,x in ipairs(j[15]) do invalidate(x[1]) end
 for _,w in ipairs(j[17]) do for _,v in ipairs(w[4]) do invalidate(v[1]) end end
@@ -3655,7 +3688,6 @@ w[4]={}
 end
 j.workerDone=true
 end
-j.accounting=nil
 if type(result)=="table" and result.error then if j.provider and result.unknown then j.provider.uncertain=true end;error(result.error,0) end
 end
 local function poll(o,j)
@@ -3680,15 +3712,12 @@ return
 end
 end
 if j[9] then extras.account(o,j,nt,o[14]) end
-if j.restoredReceipt then
-    j.restoredReceipt=nil
-    if j.provider then j.provider.due=0 end
-end
 if not v[5] then
     if not P.drive(o,j,nt) then return end
     j.provider=nil
 end
 for _,n in ipairs(v) do if n and lk[n]==j then lk[n]=nil end end
+P.untrack(j.activePort);j.activePort=nil
 if v[5] and ts[v[5]] then ts[v[5]][1]=true;ts[v[5]][2]=nt end
 j[15],j[18],j[21]=nil,nil,nil
 j[5]=2;o[3]=o[3]-1
@@ -3723,7 +3752,7 @@ return h
 end
 local function task(v,o,s,e,nt)
 local h=o and stat(o) or stq(v[2],v[3]);local w=h.awaiting;h.awaiting=nil
-local x={id=v[1],item=v[2],count=v[3],automatic=v[10],waiting=s==3 and v.waiting or nil,state=s,createdAt=v[6],deadline=v[5],replyChannel=v[4],progress=h,awaiting=w,detail=e}
+local x={id=v[1],item=v[2],count=v[3],automatic=v[10],state=s,createdAt=v[6],deadline=v[5],replyChannel=v[4],progress=h,awaiting=w,detail=e}
 x.status=({[0]="failed","active","completed","queued","cancelling"})[s]
 if s==0 and type(e)=="table" and e[1]=="cancelled" then x.status="cancelled" end
 if s==1 and w then
@@ -3755,227 +3784,9 @@ end
 return x
 end
 local function hist(id,b,s,h,e,x)
-P.changed=true
 if not ht[id] then hq[#hq+1]=id end
 ht[id]={b,s,h,e,x}
 while #hq>math.max(0,math.floor(tonumber(cf.statusHistory) or 128)) do ht[table.remove(hq,1)]=nil end
-end
--- Preserve sparse numeric keys and shared lot/source references. The
--- checkpoint is plain data, with no executable Lua or coroutine state.
-function P.packWork(root,skip)
-    local rows,refs={},{}
-    local function field(v)
-        if type(v)~="table" then
-            assert(type(v)=="number" or type(v)=="string" or type(v)=="boolean","Invalid checkpoint field")
-            return v
-        end
-        if refs[v] then return {refs[v]} end
-        local i=#rows+1;local row={}
-        refs[v]=i;rows[i]=row
-        local omit=skip[v]
-        for k,x in pairs(v) do
-            if not (omit and omit[k]) then
-                row[#row+1]=field(k)
-                row[#row+1]=field(x)
-            end
-        end
-        return {i}
-    end
-    field(root)
-    return {version=1,rows=rows}
-end
-function P.unpackWork(data)
-    assert(data.version==1 and type(data.rows)=="table" and #data.rows>0,"Unsupported work journal")
-    local tables={}
-    for i=1,#data.rows do tables[i]={} end
-    local function field(v)
-        if type(v)=="table" then return assert(tables[v[1]],"Invalid work reference") end
-        return v
-    end
-    for i,row in ipairs(data.rows) do
-        assert(type(row)=="table" and #row%2==0,"Malformed work record")
-        for j=1,#row,2 do tables[i][field(row[j])]=field(row[j+1]) end
-    end
-    return tables[1]
-end
-function P.writeWork()
-    local skip={}
-    for _,o in pairs(qs) do
-        -- Unused stock can dwarf the actual order. Preserve lot indices for
-        -- the jobs that reference them, without checkpointing the whole vault.
-        local unused={}
-        for i,lot in pairs(o[1]) do
-            if lot[5]==0 and lot[2]==lot[3] then unused[i]=true end
-        end
-        skip[o[1]]=unused
-        skip[o[17]]={[7]=true} -- consumed preview token
-        for _,j in ipairs(o[2]) do
-            for _,x in ipairs(j[3]) do unused[x[1]]=nil end
-            skip[j]={read=true,pending=true,wants=true,writing=true,[20]=true,
-                     [15]=not j[9],[18]=true}
-            if j.provider then skip[j.provider]={frame=true,open=true,used=true,first=true} end
-        end
-    end
-    -- Retain a bounded receipt history for status queries after a reboot.
-    local recent={}
-    for i=math.max(1,#hq-15),#hq do
-        local id=hq[i]
-        local record=ht[id]
-        if record then
-            recent[#recent+1]={id,record}
-            if record[5] then skip[record[5]]={materials=true} end
-        end
-    end
-    local stores={}
-    if #cq>0 then
-        for _,n in ipairs(it) do stores[n]="inventory" end
-        for _,n in ipairs(ft) do stores[n]="fluid_storage" end
-    end
-    local root={active=qs,queue=cq,recent=recent,checks=P.conditions,serial=sn,epoch=ce,stores=stores}
-    wr("work.json",P.packWork(root,skip))
-    if fs.exists("work.json.bak") then fs.delete("work.json.bak") end
-end
-function P.saveWork()
-    if ds.journal then return false end
-    local ok,why=pcall(P.writeWork)
-    if ok then P.changed=nil;return true end
-    ds.journal=true;rc=true
-    lg("Cannot save work.json. Check free space and the last transfer. "..tostring(why))
-    return false
-end
-function P.record(job,ok,receipt,grouped)
-    if not job.provider or not job[9] then return end
-    if ok and type(receipt)=="table" and not receipt.error and not receipt.unknown then
-        for i=1,#job[15] do
-            local amount=receipt[i]
-            if type(amount)~="number" or amount<0 or amount>job[15][i][5] then return end
-        end
-        job.confirmed=receipt
-        if not grouped then P.saveWork() end
-        return true
-    end
-end
-function P.restoreWork(root)
-    assert(type(root.active)=="table" and type(root.queue)=="table" and type(root.checks)=="table","Bad checkpoint")
-    local nt=os.epoch("utc")
-    P.conditions=root.checks
-    sn=math.max(sn,root.serial or 0);ce=math.max(ce,root.epoch or 0)
-    for n in pairs(P.conditions) do if not qt[n] then P.conditions[n]=nil end end
-    for _,entry in ipairs(root.recent) do
-        local v=entry[2];hist(entry[1],v[1],v[2],v[3],v[4],v[5])
-    end
-    for _,v in ipairs(root.queue) do
-        v.restored=true;v.stores=v.stores or root.stores;v.retry=nil;cq[#cq+1]=v
-    end
-    local stopped,byJob={},{}
-    for id,o in pairs(root.active) do
-        assert(o[17][1]==id and type(o[2])=="table" and not ht[id],"Inconsistent order ID")
-        if o[10] or o.closing then stopped[id]="Order was stopping during disconnect" end
-        for _,j in ipairs(o[2]) do
-            byJob[j]=id
-            if j[5]==1 then
-                if not j.provider then
-                    if j[14]~="b" or not j[9] or j.confirmed~=true then
-                        stopped[id]="Interrupted craft. Check returned ingredients and output before resubmitting."
-                    end
-                elseif j[9] and not j.confirmed or j.accounting or j.provider.uncertain then
-                    stopped[id]="Transfer not confirmed. Inspect "..tostring(j[6][1] or j[6][3]).." before resubmitting."
-                end
-            end
-        end
-    end
-    -- Sharing a machine also shares the output ordering obligation.
-    local changed=true
-    while changed do
-        changed=false
-        for id,o in pairs(root.active) do if not stopped[id] then
-            for _,j in ipairs(o[2]) do
-                local p=j.provider
-                local peer=p and (p.head or p.tail)
-                if peer and (not byJob[peer] or stopped[byJob[peer]]) then
-                    stopped[id]="Interrupted shared machine order";changed=true
-                end
-            end
-        end end
-    end
-    for id,o in pairs(root.active) do
-        if stopped[id] then
-            for _,j in ipairs(o[2]) do if j[5]==1 then
-                if j.provider then
-                    for _,n in ipairs(j[6]) do if n then P.isolate(n,"interrupted transfer",j.provider) end end
-                elseif not j[6].vanilla then P.isolate(j[6][5],"turtle") end
-            end end
-            local reason={"interrupted",stopped[id]}
-            hist(id,o[5],0,stat(o),reason,task(o[17],o,0,reason,nt))
-            lg(id.." "..stopped[id])
-        else
-            qs[id]=o;o[4]={};o[7]={};o[13]=nil;o[16]=nil;o.gridSince=nt
-            local left=0
-            for i,j in ipairs(o[2]) do
-                if j[5]~=2 then left=left+1 end
-                for dep in pairs(j[4]) do if o[2][dep][5]==2 then j[4][dep]=nil end end
-                if j[5]==1 then
-                    local p=j.provider
-                    assert(p and p.owner==id or not p and j[14]=="b" and j.confirmed==true,"Missing provider identity")
-                    j[7]=nt;o[7][i]=true
-                    if p then p.due=0 end
-                    if not p or not p.head then
-                        for _,name in ipairs(j[6]) do if name then
-                            assert(not lk[name] or lk[name]==j,"Overlapping machine ownership")
-                            lk[name]=j
-                        end end
-                    end
-                    -- Reconcile only known counts. Never queue an old move.
-                    if j[9] then j[10]=1;j[18]=j.confirmed;j.restoredReceipt=true;tx[j[9]]=j end
-                elseif j[5]==0 then
-                    j.offered=nil
-                    if not next(j[4]) then o[4][#o[4]+1]=i end
-                end
-            end
-            o[3]=left
-            lg("Restored order "..id)
-        end
-    end
-    if next(stopped) then wr("quarantine.json",qt) end
-    rebuild()
-    for _,o in pairs(qs) do
-        for _,j in ipairs(o[2]) do
-            local b=j.provider and j.provider.stage
-            if b then
-                assert(not rs[b.key] and not sp[b.key] and not extras.depotSlots[b.key],"Conflicting depot reservation")
-                b.writing=nil;b.wants=nil;b[7]=nt
-                assert(extras.claim(b,{{b.n,b.s,b.n,b.s,1,b.wait[1][6]}}))
-                extras.depotSlots[b.key]=true
-            end
-        end
-    end
-    rg();rf()
-    P.changed=true
-end
-function P.loadWork()
-    local file="work.json"
-    if not fs.exists(file) and not fs.exists(file..".tmp") and not fs.exists(file..".bak") then return end
-    local ok,why=pcall(function()
-        -- A missing primary during the rename window means the verified
-        -- temporary file is newer. Never fall back to a stale dispatch.
-        if not fs.exists(file) then
-            assert(fs.exists(file..".tmp"),"Missing current journal")
-            fs.move(file..".tmp",file)
-        end
-        local data=textutils.unserialiseJSON(readBytes(file),{parse_empty_array=false})
-        P.restoreWork(P.unpackWork(data))
-    end)
-    if not ok then
-        -- No partial restore is eligible for execution or result delivery.
-        for id in pairs(qs) do qs[id]=nil end
-        for i=#cq,1,-1 do cq[i]=nil end
-        for _,t in ipairs({lk,tx,extras.writers,extras.waiters,extras.depotSlots}) do
-            for k in pairs(t) do t[k]=nil end
-        end
-        rebuild()
-        ds.journal=true;rc=true
-        lg("Work journal needs inspection. No orders replayed. "..tostring(why))
-    end
 end
 -- Return only confirmed inputs above the baseline to the original slot
 -- or tank. An uncertain write or refused extraction leaves the machine held.
@@ -4050,10 +3861,7 @@ function extras.returnUnused(o,j,parent)
 end
 local function fin(id,o,ok,e)
 if ok and o[17].delivery==cf.commandBox and o[17].delivery and P.boxOwner then return end
-local first=not o.closing
-o.closing=true;P.changed=true
 if not ok then
-if first and qs[id]==o then P.saveWork() end
 if not o[10] then o[10]=type(e)=="table" and e or {"execution",tostring(e)};lg(id.." "..textutils.serialiseJSON(o[10])) end
 local waiting=false
 for _,j in ipairs(o[2]) do if j[9] then
@@ -4107,19 +3915,16 @@ if not j.recovered and not j.workerDone and not (j.notSent and not j.fed) and no
 P.isolate(n,j[6][5] and not j[6].vanilla and "turtle" or "machine",j.provider);ch=true
 end
 end end end
+P.untrack(j.activePort)
 end
-if ch then local saved,why=pcall(wr,"quarantine.json",qt);if not saved then ds.recovery=true;rc=true;lg(why) end end
+if ch then local saved,why=pcall(ioState.saveHolds,qt);if not saved then ds.recovery=true;rc=true;lg(why) end end
 end
 local h=stat(o);h.awaiting=nil;local e=not ok and o[10] or nil;hist(id,o[5],ok and 2 or 0,h,e,task(o[17],o,ok and 2 or 0,e,os.epoch("utc")))
 qs[id]=nil;rebuild();if next(pin) then rg();rf() end
 if ok and o[17].delivery then
 P.delivering=o[17].delivery
-if ht[id] then ht[id][5].delivery={uncertain=true,reason="Interrupted delivery. Check "..P.delivering.." before requesting more."} end
-local done,result=pcall(function()
-    assert(P.saveWork(),"Delivery stopped. Could not save work.json")
-    return extras.deliver(o)
-end)
-P.delivering=nil;P.changed=true
+local done,result=pcall(extras.deliver,o)
+P.delivering=nil
 if not done then result={moved=0,uncertain=true,reason=tostring(result)} end
 if ht[id] then ht[id][5].delivery=result end
 if result.moved~=o[17][3] then lg("TBOX "..id.." delivered "..result.moved.."/"..o[17][3].." "..tostring(result.reason)) end
@@ -4129,7 +3934,6 @@ local k=o[17][2];extras.stockSample=nil
 if extras.io.stock[k] then extras.stockTimers[k]=not ok and {retry=os.clock()+5} or nil end
 if not ok then extras.stockNotice={id=id,item=k,failed=true} end
 elseif o[5]~=0 then pcall(m.transmit,o[5],1818,{id,ok and 2 or 0,not ok and o[10] or nil}) end
-P.changed=true
 end
 local function restart(n,v,b)
 local z=v[4]
@@ -4223,7 +4027,7 @@ v[3]=amount;v[8]=limit
 return plan(k,amount,false,nil,limit,nil,view)
 end
 local function admit(fresh)
-if P.boxOwner or ds.journal then return end
+if P.boxOwner then return end
 for i=#cq,1,-1 do local v=cq[i];if exp(v[5]) then table.remove(cq,i);reject(v,{"cancelled","deadline"}) end end
 if P.blocked() then for _,v in ipairs(cq) do reject(v,{"recovery"}) end;cq={};return end
 local n=0;for _ in pairs(qs) do n=n+1 end
@@ -4233,14 +4037,7 @@ local ok,e=pcall(function()local d,c=bk.refresh(false);if d and c then vd(d);db=
 if old~=textutils.serialiseJSON({bk.full,bk.missing}) then os.queueEvent("recipe_storage") end
 if not ok then lg(e);for _,v in ipairs(cq) do reject(v,{"recipe_storage"}) end;cq={};return end
 end
-if #bk.missing>0 then
-    for i=#cq,1,-1 do
-        local v=cq[i]
-        if v.restored then v.waiting={"recipe_missing",bk.missing}
-        else table.remove(cq,i);reject(v,{"recipe_missing",bk.missing}) end
-    end
-    return
-end
+if #bk.missing>0 then for _,v in ipairs(cq) do reject(v,{"recipe_missing",bk.missing}) end;cq={};return end
 local view={}
 local shares={}
 for i=1,math.min(#cq,math.max(1,cf.maxQueues or 4)-n) do
@@ -4249,12 +4046,8 @@ if not v[8] and not v[9] then
 local key=v[2].."|"..v[3];shares[key]=(shares[key] or 0)+1
 end
 end
-local remaining=#cq
-while remaining>0 and not P.blocked() and not op and not pl and #cq>0 and n<math.max(1,cf.maxQueues or 4) do
-remaining=remaining-1
-local v=cq[1];local id,k,a,b=table.unpack(v)
-if v.retry and v.retry>os.epoch("utc") then table.insert(cq,table.remove(cq,1))
-else
+while not P.blocked() and not op and not pl and #cq>0 and n<math.max(1,cf.maxQueues or 4) do
+local v=table.remove(cq,1);local id,k,a,b=table.unpack(v)
 pl=true;local ok,o,e=pcall(function()
 if not view.ss or v[8] then rg();rf();view={} end
 if v[9] then
@@ -4264,23 +4057,14 @@ end
 view.shares=shares[k.."|"..a]
 return plan(k,a,false,v[7],v[8],nil,view)
 end);pl=false
-table.remove(cq,1);P.changed=true
 if not ok or v[9] then view={} end
 if ok and o and exp(v[5]) then rebuild();reject(v,{"cancelled","deadline"})
-elseif ok and o then v.retry=nil;v.waiting=nil;v.stores=nil;o[5],o[6],o[15],o[17]=b,os.epoch("utc"),v[5],v;qs[id]=o;n=n+1;reply(b,id,1,#o[2])
+elseif ok and o then o[5],o[6],o[15],o[17]=b,os.epoch("utc"),v[5],v;qs[id]=o;n=n+1;reply(b,id,1,#o[2])
 else
 rebuild()
 local z=ok and e or {"planning",tostring(o)}
-if v.restored and z and (z[1]=="ingredients" or z[1]=="storage_capacity" or z[1]=="fluid_storage_capacity") then
-    for name,kind in pairs(v.stores or {}) do
-        if st[name] and not peripheral.hasType(name,kind) then z={"offline",name};break end
-    end
-end
-if v.restored and z and (z[1]=="machines" or z[1]=="quarantined" or z[1]=="offline" or z[1]=="recovering" or z[1]=="busy") then
-    v.waiting=z;v.retry=os.epoch("utc")+P.interval();cq[#cq+1]=v
-elseif not (v[9] and fresh and fresh.id==id and ok and z and z[1]~="cancelled") then
+if not (v[9] and fresh and fresh.id==id and ok and z and z[1]~="cancelled") then
 lg(id.." "..textutils.serialiseJSON(z));reject(v,z)
-end
 end
 end
 end
@@ -4304,8 +4088,7 @@ elseif P.blocked() then return true,reject(q,{"recovery"})
 elseif not pos(v[2]) or v[2]>2147483647 then return true,reject(q,{"count",v[2]})
 elseif #bk.missing>0 then return true,reject(q,{"recipe_missing",bk.missing})
 elseif #cq>=(cf.maxPending or 128) then return true,reject(q,{"queue_full"}) end
-cq[#cq+1]=q;P.changed=true
-if not P.saveWork() then table.remove(cq);return true,reject(q,{"recovery","Could not save order"}) end
+cq[#cq+1]=q
 reply(b,id,3,#cq);local t=task(q,nil,3,nil,nt);t.position=#cq;return true,t
 end
 local function held(n)
@@ -4380,9 +4163,11 @@ function P.review()
         for n in pairs(lk) do if extras.vanilla(n) then active=true end end
         if not active then extras.recoverGrid() end
     end
+    if next(P.pending) and not P.boxOwner then P.drain(now) end
+    if P.retrySave then P.releaseActive() end
     if not next(qt) then return end
     local clear={}
-    for n,why in pairs(qt) do
+    for n,why in pairs(qt) do if why~="cleanup" then
         local probe=P.checks[n]
         if not probe then
             probe={why=why,at=now}
@@ -4405,7 +4190,7 @@ function P.review()
                 P.reasons[n]="verifying clean state"
             end
         end
-    end
+    end end
     if not next(clear) then return end
     local changed,copy=false,{}
     for n,why in pairs(qt) do
@@ -4413,11 +4198,11 @@ function P.review()
         else copy[n]=why end
     end
     if not changed then return end
-    local ok,err=pcall(wr,"quarantine.json",copy)
+    local ok,err=pcall(ioState.saveHolds,copy)
     if not ok then lg("Cannot save quarantine changes: "..tostring(err));return end
     for n,why in pairs(clear) do if not copy[n] and qt[n]==why then
         qt[n]=nil;P.cleanSince[n]=nil;P.conditions[n]=nil;P.reasons[n]=nil
-        invalidate(n);P.changed=true;lg("Quarantine cleared after verification: "..n)
+        invalidate(n);lg("Quarantine cleared after verification: "..n)
     end end
     P.idle={};extras.refresh=true
 end
@@ -4446,7 +4231,7 @@ function extras.startupTick()
 if P.boxOwner or op or pl or P.blocked() then return end
 for n,s in pairs(extras.startup) do
 if se[n]~=s.session then extras.startup[n]=nil
-elseif not s.reply and not P.scanLocks[n] and not lk[n] and not rr[n] and ts[n] and not ts[n][1] then
+elseif qt[n]~="cleanup" and not s.reply and not P.scanLocks[n] and not lk[n] and not rr[n] and ts[n] and not ts[n][1] then
 local ok,e=pcall(function()
 local available={}
 for _,dest in ipairs(it) do if dest~=n and not lk[dest] and not held(dest) and not isBox(dest) then available[#available+1]=dest end end
@@ -4894,7 +4679,7 @@ local nt=os.epoch("utc")
 local id="stock:"..os.getComputerID()..":"..nt..":"..sn
 while qs[id] or ht[id] do sn=sn+1;id="stock:"..os.getComputerID()..":"..nt..":"..sn end
 o[5],o[6],o[17]=0,nt,{id,key,amount,0,nil,nt,nil,r.amount,nil,true}
-qs[id]=o;P.changed=true;extras.stockTimers[key]=nil
+qs[id]=o;extras.stockTimers[key]=nil
 os.queueEvent("schedule")
 end
 function extras.ioValid(n,kind)
@@ -4961,11 +4746,14 @@ local ok,e=extras.ioSave(data);if not ok then return false,e end;return true,leg
 end
 return false,{"command"}
 end
-function extras.importItems(src,policy,gridRecovery)
-if not gridRecovery and not extras.ioValid(src) then return 0 end
+function extras.importItems(src,policy,recovery)
+if not recovery and not extras.ioValid(src) then return 0 end
 local listed={};for _,k in ipairs(policy.partition or {}) do listed[k]=true end
-local source=pc(src,"list");local rows={};for sl,v in pairs(source) do
+local source=policy.source or pc(src,"list");local rows={};for sl,v in pairs(source) do
+local blocked=policy.refused and policy.refused[sl]
+if not (policy.skip and policy.skip[sl]) and not (blocked and os.clock()<blocked.untilTime and P.same(blocked,v) and blocked.count==v.count) then
 if v.count>0 and ((policy.mode=="whitelist" and listed[v.name]) or (policy.mode=="blacklist" and not listed[v.name])) then rows[#rows+1]={slot=sl,name=v.name,count=v.count,nbt=v.nbt} end
+end
 end
 if (policy.threshold or 0)>0 then
 local keep={}
@@ -4976,7 +4764,10 @@ if v.count==0 then table.remove(rows,i) end
 end
 end
 if #rows==0 then return 0 end
-table.sort(rows,function(a,b)return a.slot<b.slot end)
+table.sort(rows,function(a,b)
+    if recovery then return a.slot>b.slot end
+    return a.slot<b.slot
+end)
 local q=reads();local ih=inflight();local dests={}
 for _,n in ipairs(it) do if n~=src and not lk[n] and not qt[n] and not isBox(n) then
 for _,v in ipairs(rows) do if allow(n,v.name,true) then q.inventory(n);dests[#dests+1]=n;break end end
@@ -4986,10 +4777,10 @@ local data=q.data;local jobs={}
 for i,v in ipairs(rows) do
 if #jobs>=128 then break end
 if (i-1)%64==0 then
-for j=i,math.min(i+63,#rows) do q.add(src,"getItemDetail",rows[j].slot) end
+for j=i,math.min(i+63,#rows) do if src~=tn then q.add(src,"getItemDetail",rows[j].slot) end end
 q.run(true)
 end
-local detail=data[src]["d"..v.slot]
+local detail=src==tn and turtle.getItemDetail(v.slot,true) or (data[src] or {})["d"..v.slot]
 if detail and detail.name==v.name and detail.nbt==v.nbt and type(detail.maxCount)=="number" then
 local left=math.min(v.count,detail.count or v.count)
 for _,name in ipairs(dests) do
@@ -5000,6 +4791,7 @@ for sl=1,d.size do
 if left<=0 or #jobs>=128 then break end
 local old=d.list[sl];local key=ky(name,sl,v.name)
 if not rs[key] and not sp[key] and not ih[key] and not extras.writers[key] and not extras.waiters[key] and
+(not recovery or not (extras.depotSlots[key] or keep({}, {}, name,sl))) and
 ((pass==1 and old and old.name==v.name and old.nbt==v.nbt and old.count<detail.maxCount) or (pass==2 and not old)) then
 local count=old and old.count or 0;local amount=math.min(left,math.min(q.limit(name,sl,#rows),detail.maxCount)-count)
 if amount>0 then
@@ -5015,16 +4807,26 @@ if left<=0 or #jobs>=128 then break end
 end
 end
 end
-local result=mv(jobs,gridRecovery and "o" or "bus");local moved=0
+local result=mv(jobs,recovery and "o" or "bus");local moved=0
 for i=1,#jobs do moved=moved+(result[i] or 0) end
+if policy.cleanup then
+    -- Some machines expose inputs they never allow us to withdraw.
+    -- Skip that unchanged slot briefly, but always try new products.
+    for i,x in ipairs(jobs) do if result[i]==0 then
+        local item=source[x[2]]
+        policy.refused[x[2]]={name=item.name,nbt=item.nbt,count=item.count,untilTime=os.clock()+5}
+    end end
+end
 if result.error then error(result.error,0) end
 return moved
 end
 function extras.importFluids(src,policy)
-if not extras.ioValid(src,"fluid") then return 0 end
+if not policy.cleanup and not extras.ioValid(src,"fluid") then return 0 end
 local listed={};for _,k in ipairs(policy.partition or {}) do listed[k]=true end
 local rows,q={},reads()
-for name,amount in pairs(tm(src)) do
+for name,amount in pairs(policy.source or tm(src)) do
+local blocked=policy.refused and policy.refused[name]
+if blocked and blocked.amount==amount and os.clock()<blocked.untilTime then amount=0 end
 amount=amount-(policy.threshold or 0)
 if amount>0 and ((policy.mode=="whitelist" and listed[name]) or (policy.mode=="blacklist" and not listed[name])) then
 local row={src=src,name=name,left=amount,targets={}};rows[#rows+1]=row
@@ -5036,7 +4838,125 @@ end
 end
 end
 table.sort(rows,function(a,b)return a.name<b.name end)
-return extras.fillFluids(rows,q.run(true),128)
+local moved=extras.fillFluids(rows,q.run(true),128)
+if policy.cleanup then
+    for _,r in ipairs(rows) do if r.left==policy.source[r.name] and #r.targets>0 then
+        policy.refused[r.name]={amount=r.left,untilTime=os.clock()+5}
+    end end
+end
+return moved
+end
+-- On boot, only the ports actually in use need attention. Keep split
+-- inputs and outputs together so a locked input can finish on its own.
+function P.recoverMachines()
+    if not ds.recovery then return end
+    local ok,why=pcall(function()
+        local active=rd("active","{}")
+        if active.version==1 and type(active.ports)=="table" then
+            -- Older scan markers stored one name per peripheral.
+            local old=active.ports;active={}
+            for n in pairs(old) do
+                local item=peripheral.hasType(n,"inventory") and n or false
+                local fluid=peripheral.hasType(n,"fluid_storage") and n or false
+                active[n]={item or not fluid and n,item,fluid,fluid}
+            end
+        end
+        assert(next(active),"Empty active marker")
+        for id,v in pairs(active) do
+            assert(type(id)=="string" and type(v)=="table" and #v==4 and id==(v[1] or v[2] or v[3] or v[4]),"Invalid machine marker")
+            for _,n in ipairs(v) do assert(n==false or type(n)=="string" and n~="","Invalid port") end
+        end
+        local changed=false
+        P.active=active
+        for id,v in pairs(active) do
+            P.pending[id]={}
+            for _,n in ipairs(v) do if n then
+                if qt[n]=="machine" or qt[n]=="turtle" or qt[n]=="interrupted transfer" then
+                    changed=true;qt[n]=nil
+                end
+                if not qt[n] then qt[n]="cleanup" end
+            end end
+        end
+        if changed then ioState.saveHolds(qt) end
+        ds.recovery=nil;rc=P.blocked()
+    end)
+    if not ok then lg("Cannot read active machines. Inspect the marker before startup recover. "..tostring(why)) end
+end
+function P.keepSlots(v,n)
+    local skip={}
+    for _,s in ipairs((cf.keep or {})[n] or {}) do skip[s]=true end
+    local names={[n]=true}
+    for k,g in pairs(cf.machines or {}) do for _,ports in ipairs(g) do
+        if ports[1]==n or ports[2]==n then names[k]=true end
+    end end
+    for _,g in pairs(db) do for _,r in ipairs(g) do if r[9] and (next(r[9][1] or {}) or next(r[9][2] or {})) then
+        for _,selector in ipairs(r[1]) do for k in pairs(names) do
+            if mt(selector,k,v) then
+                for i=1,2 do if v[i]==n then
+                    for _,s in ipairs(r[9][i] or {}) do skip[s]=true end
+                end end
+            end
+        end end
+    end end end
+    return skip
+end
+function P.drainPort(n,fluid,policy)
+    if not qt[n] then qt[n]="cleanup" end
+    assert(qt[n]=="cleanup" and not st[n] and not isBox(n) and not P.busy(n) and not held(n),"Port reserved or on hold: "..n)
+    if fluid then
+        assert(peripheral.hasType(n,"fluid_storage"),"Waiting for tank "..n)
+        policy.source=tm(n)
+        if not next(policy.source) then return true end
+        if extras.importFluids(n,policy)==0 then return false end
+        return not next(tm(n))
+    end
+    local function list()
+        if n~=tn then
+            assert(peripheral.hasType(n,"inventory"),"Waiting for inventory "..n)
+            return pc(n,"list")
+        end
+        local t={};for s=1,16 do t[s]=turtle.getItemDetail(s) end;return t
+    end
+    local function empty(items)
+        for s in pairs(items) do if not policy.skip[s] then return false end end
+        return true
+    end
+    policy.source=list()
+    if empty(policy.source) then return true end
+    if extras.importItems(n,policy,true)==0 then return false end
+    return empty(list())
+end
+function P.drain(now)
+    local changed=false
+    for id,state in pairs(P.pending) do
+        local v,reason,seen=P.active[id]
+        -- Try every output even if the input refuses extraction.
+        for _,i in ipairs({2,4,1,3}) do
+            local n=v[i]
+            if n and (i%2==0 or v[i+1]~=n) then
+                local policy=state[i] or {mode="blacklist",cleanup=true,refused={},skip=i<=2 and P.keepSlots(v,n)}
+                state[i]=policy
+                local ok,empty=pcall(P.drainPort,n,i>2,policy)
+                if type(policy.source)=="table" and next(policy.source) then seen=true end
+                policy.source=nil
+                if not ok then reason=tostring(empty):gsub("^.-:%d+: ","")
+                elseif not empty then reason=reason or "Waiting for output or free storage at "..n end
+            end
+        end
+        -- A machine can briefly appear empty while a product is in transit.
+        if reason then state.waiting=true;state.empty=nil
+        elseif (state.waiting or not seen) and (not state.empty or now-state.empty<500) then
+            state.empty=state.empty or now;reason="Checking for late output"
+        end
+        for _,n in ipairs(v) do if n and qt[n]=="cleanup" then
+            P.reasons[n]=reason
+            if not reason then qt[n]=nil;invalidate(n) end
+        end end
+        if not reason then
+            P.pending[id]=nil;P.active[id]=nil;changed=true
+        end
+    end
+    if changed then P.releaseActive();extras.refresh=true end
 end
 extras.exportRequests={}
 function extras.tankRoom(dest,k,target)
@@ -5515,8 +5435,8 @@ return submit(b,{id,x,y,v[7],v[8],v[9]})
 elseif a=="tasks.cancel" then
 if type(id)~="string" then return false,{"invalid"} end
 local o=qs[id]
-if o then o[14]=o[14] or {"cancelled"};P.saveWork();if not o[17][10] then reply(o[5],id,4,o[14]) end;return true,one(id) end
-for i,q in ipairs(cq) do if q[1]==id then table.remove(cq,i);reject(q,{"cancelled"});P.saveWork();return true,one(id) or task(q,nil,0,{"cancelled"},nt) end end
+if o then o[14]=o[14] or {"cancelled"};if not o[17][10] then reply(o[5],id,4,o[14]) end;return true,one(id) end
+for i,q in ipairs(cq) do if q[1]==id then table.remove(cq,i);reject(q,{"cancelled"});return true,one(id) or task(q,nil,0,{"cancelled"},nt) end end
 local t=one(id);return t~=nil,t or {"unknown"}
 end
 if a=="automation.stock" then return extras.stockAPI(id,x,y) end
@@ -5715,6 +5635,7 @@ if f~="get" and op then return false,{"training","Local scanner active"} end
 if f~="get" and d=="quarantine" then
     if type(id)~="string" then return false,{"invalid"} end
     local conflict=P.busy(id)
+    if qt[id]=="cleanup" then return false,P.status(id) end
     if conflict then return false,conflict end
     if held(id) then return false,{"reserved",id} end
 end
@@ -5774,9 +5695,10 @@ if f=="get" then if old==nil then return false,{"unknown"} end;return true,{id=i
 if f=="delete" and old==nil then return false,{"unknown"} end
 if f=="add" and old~=nil then return false,{"exists"} end
 if f~="delete" and (type(x)~="string" or x=="" or x=="turtle") then return false,{"invalid"} end
+if x=="machine" or x=="cleanup" or x=="unconfirmed transfer" or x=="interrupted transfer" then x="manual hold, "..x end
 local h=cp(qt);if f=="delete" then h[id]=nil else h[id]=x end
-wr("quarantine.json",h);qt[id]=h[id];P.cleanSince[id]=nil;P.reasons[id]=nil;P.checks[id]=nil;P.conditions[id]=h[id] and {manual=true} or nil
-P.changed=true;P.nextCheck=0;P.idle={};invalidate(id);P.saveWork();return true,{id=id,reason=h[id]}
+ioState.saveHolds(h);qt[id]=h[id];P.cleanSince[id]=nil;P.reasons[id]=nil;P.checks[id]=nil;P.conditions[id]=h[id] and {manual=true} or nil
+P.nextCheck=0;P.idle={};invalidate(id);return true,{id=id,reason=h[id]}
 end
 end
 extras.replies={};extras.replyKeys={}
@@ -5836,9 +5758,9 @@ elseif c==1818 and v[1]=="cancel" and type(v[2])=="string" then
 local id=v[2];local o=qs[id]
 if o then
 if o[5]~=b then reply(b,id,0,{"unknown"});return end
-o[14]=o[14] or {"cancelled"};P.saveWork();reply(b,id,4,o[14]);return
+o[14]=o[14] or {"cancelled"};reply(b,id,4,o[14]);return
 end
-for i,x in ipairs(cq) do if x[1]==id and x[4]==b then table.remove(cq,i);reject(x,{"cancelled"});P.saveWork();return end end
+for i,x in ipairs(cq) do if x[1]==id and x[4]==b then table.remove(cq,i);reject(x,{"cancelled"});return end end
 local h=ht[id];if h and h[1]==b then reply(b,id,h[2],h[4]) else reply(b,id,0,{"unknown"}) end
 elseif c==1818 and type(v[1])=="string" and type(v[2])=="number" then
 submit(b,{v[1],v[2],v[3],v[4]})
@@ -5847,7 +5769,6 @@ if v[1]==0 and type(v[2])=="string" and type(v[3])=="boolean" and type(v[4])=="n
 restart(v[2],v,b);extras.startupRequest(v[2],v,b);if se[v[2]]==v[4] and not rr[v[2]] and v[6] then m.transmit(b,1820,{0,v[2],v[4]}) end
 elseif v[1]==1 and type(v[4])=="boolean" and type(v[6])=="number" and se[v[2]]==v[6] then local j=tx[v[3]];if j and j[16]==v[2] and j[10]==nil then
 j[10]=v[4] and 1 or 0;j[18]=v[5]
-if v[4] and j[14]=="b" then j.confirmed=true;P.saveWork() end
 if cf.profileTransfers then lg("PROFILE worker acknowledgement "..v[3].." "..(os.epoch("utc")-(j[19] or os.epoch("utc"))).."ms") end
 if not v[4] and type(v[7])=="table" then j.workerReceipts=v[7] end
 extras.release(j)
@@ -6114,7 +6035,6 @@ for _,fn in ipairs({extras.ioTick,extras.stockTick}) do
 local ok,e=pcall(fn);if not ok then pl=false;lg(e) end
 end
 end
-if P.changed then P.saveWork() end
 extras.cycling=false
 os.cancelTimer(ti);ti=os.startTimer(.05)
 if #nq==0 and #aq==0 then
@@ -6128,47 +6048,16 @@ end
 end
 local gr={1,2,3,5,6,7,9,10,11}
 local dirty=false
-local function mark()
-if not dirty then local f=assert(fs.open("active","w"));f.close();dirty=true end
-end
--- One teaching sample per ticket. Separate machines may wait concurrently.
--- The shared TBOX, refund paths and recipe commits are serialized. A
--- selector list describes interchangeable providers for ONE sample.
 P.results={};P.resultOrder={}
-function P.scanJournal()
-    local ports={}
-    for _,s in pairs(P.scans) do
-        if s.dirty then
-            for n in pairs(s.ports) do ports[n]=s.sampleDevice==n and not s.sampleVanilla and "turtle" or "machine" end
-        end
-    end
-    if next(ports) then wr("active",{version=1,ports=ports})
-    elseif fs.exists("active") then fs.delete("active") end
-    if fs.exists("active.bak") then fs.delete("active.bak") end
-end
-function P.marker(s)
-    if not (s and s.ports) then mark();return end
-    s.dirty=true;P.scanJournal()
+function P.marker(s,v)
+    local id=P.track(v)
+    if s and s.ports then s.dirty=id else dirty=id end
 end
 function P.unmark(s)
-    if not (s and s.ports) then fs.delete("active");dirty=false;return end
-    s.dirty=false;P.scanJournal()
-end
-function P.restoreScan()
-    if not ds.recovery then return end
-    local ok,why=pcall(function()
-        local record=rd("active","{}")
-        assert(record.version==1 and type(record.ports)=="table" and next(record.ports),"Unknown legacy active marker")
-        for n,r in pairs(record.ports) do
-            assert(type(n)=="string" and (r=="machine" or r=="turtle"),"Invalid active scan")
-            P.isolate(n,r)
-        end
-        wr("quarantine.json",qt)
-        P.scanJournal()
-        ds.recovery=nil;rc=P.blocked()
-        lg("Interrupted scan stopped. Inspect sample endpoints and TBOX before scanning again.")
-    end)
-    if not ok then lg("Recovery required. Inspect inventories before startup recover. "..tostring(why)) end
+    local localScan=not (s and s.ports)
+    local key
+    if localScan then key=dirty;dirty=false else key=s.dirty;s.dirty=false end
+    if key==true then P.gridClear() else P.untrack(key) end
 end
 function P.releaseBox(s)
     if s and P.boxOwner==s then P.boxOwner=nil end
@@ -6193,8 +6082,10 @@ function P.learn(s)
     local ok,result=pcall(extras.train,s)
     if s.dirty then
         for name in pairs(s.ports) do P.isolate(name,ts[name] and "turtle" or "machine") end
-        local saved,e=pcall(wr,"quarantine.json",qt)
-        if not saved then lg(e);ds.scan=true;rc=true else P.unmark(s) end
+        local saved,e=pcall(ioState.saveHolds,qt)
+        if not saved then lg(e);ds.scan=true;rc=true
+        elseif s.dirty==true then extras.gridInFlight=nil
+        else P.unmark(s) end
     end
     P.releaseBox(s)
     if not ok or s.cancel or not next(result) then
@@ -6296,7 +6187,7 @@ for i=1,16 do
 assert(same(turtle.getItemDetail(i),grid[i] and initial[i] or nil),"Grid changed in slot "..i)
 end
 end
-mark()
+P.marker(nil,{tn,tn,false,false})
 local ok,why=pcall(function()
 mv(h);checkGrid()
 if stop() then return end
@@ -6353,7 +6244,7 @@ for s=1,16 do if not grid[s] and (s~=16 or initial[s]) and not same(initial[s],t
 failures[#failures+1]="Check turtle slot "..s
 end end
 if #failures>0 then error(table.concat(failures,"; "),0) end
-if not (remote and extras.training and extras.training.fromBox) then fs.delete("active");dirty=false end
+if not (remote and extras.training and extras.training.fromBox) then P.unmark(nil) end
 if not ok then error(why,0) end
 if stop() then return {} end
 return out
@@ -6450,7 +6341,7 @@ for _,k in ipairs(keys) do
 end
 assert(#h>0,"No ingredients")
 if stop() then return {} end
-P.marker(session)
+P.marker(session,endpoints)
 local receipts=mv(h,"scan")
 local transferred,added={},{}
 local issue=receipts.error
@@ -6649,10 +6540,11 @@ if not ok then
 if n==3 then ds.scan=true;rc=true
 else
 for i,x in ipairs(io) do if x and (n==2 or i>=3) then qt[x]="machine" end end;if n==1 and sel then qt[sel]="machine" end
-local a,b=pcall(wr,"quarantine.json",qt);if not a then lg(b);ds.scan=true;rc=true end
+local a,b=pcall(ioState.saveHolds,qt);if not a then lg(b);ds.scan=true;rc=true end
 end
 end
-if not P.blocked() and not next(P.scans) and fs.exists("active") then fs.delete("active") end;dirty=false
+if dirty==true and not ok then extras.gridInFlight=nil;dirty=false
+elseif not P.blocked() then P.unmark(nil) end
 end
 end
 local function context()
@@ -6759,7 +6651,8 @@ end
 assert(#stage>0,"Place ingredients in the middle 3x3 of the TBOX")
 assert(out,"Free one TBOX slot for the output")
 if stop() then return {} end
-P.marker(s)
+P.gridMark(relay,buffer,{grid})
+if s and s.ports then s.dirty=true else dirty=true end
 local function matches(actual)
 local count=0;for _ in pairs(actual) do count=count+1 end
 if count~=#stage then return false end
@@ -6859,7 +6752,7 @@ local device=extras.device(s,n)
 device.select(16)
 return device.craft(count,expected)
 end
-P.marker(s)
+P.marker(s,{n,n,false,false})
 local receipt=mv(stage,"scan");local actual=inventory()
 if receipt.error then
     local safe=not receipt.unknown
@@ -7168,7 +7061,7 @@ function extras.recoverGrid()
     if P.blocked() or extras.gridInFlight then return end
     local ok,why=pcall(function()
         local j=textutils.unserialiseJSON(readBytes("grid-active.json"),{parse_empty_array=false})
-        assert(type(j)=="table" and j.version==1 and type(j.grids)=="table" and #j.grids>0 and type(j.inputs)=="table" and type(j.outputs)=="table","Unreadable grid recovery journal")
+        assert(type(j)=="table" and type(j.grids)=="table" and #j.grids>0,"Unreadable grid marker")
         local relay,buffer,grids=j.relay,j.buffer,j.grids
         if relay and extras.relay~=relay and peripheral.isPresent(relay) then
             -- Never drive the replacement selected during a partial reconnect.
@@ -7191,24 +7084,13 @@ function extras.recoverGrid()
             end
         end
         low()
-        assert(extras.gridConnected(relay,buffer,grids),"Recovery topology changed: reconnect original relay, buffer and crafters")
-        local expected={}
-        for _,n in ipairs(grids) do expected[n]={} end
-        for _,x in ipairs(j.inputs) do
-            assert(expected[x.crafter] and pos(x.slot) and type(x.name)=="string","Invalid recovery input")
-            expected[x.crafter][x.slot]=x
-        end
         local function snapshot()
-            local d=extras.gridSnapshot(relay,buffer,grids)
-            local totals={}
-            for _,x in pairs(d[buffer].list) do
-                totals[x.name]=(totals[x.name] or 0)+x.count
-                assert(type(j.outputs[x.name])=="number" and totals[x.name]<=j.outputs[x.name],"Unexpected recovery buffer item: "..x.name)
+            assert(buffer and buffer==cf.buffer and peripheral.hasType(buffer,"inventory"),"Reconnect the original shared buffer")
+            local d={[buffer]={list=extras.gridList(buffer)}}
+            for _,n in ipairs(grids) do
+                assert(extras.vanilla(n) and peripheral.hasType(n,"inventory"),"Reconnect "..n)
+                d[n]={list=extras.gridList(n)}
             end
-            for _,n in ipairs(grids) do for slot,x in pairs(d[n].list) do
-                local e=expected[n][slot]
-                assert(e and x.name==e.name and x.count==1 and (not e.expectNBT or x.nbt==e.nbt),"Unexpected recovery item in "..n)
-            end end
             return d
         end
         local d=snapshot()
@@ -7236,7 +7118,7 @@ function extras.recoverGrid()
                 clean[n]=nil;P.conditions[n]=nil
             end
         end
-        wr("quarantine.json",clean)
+        ioState.saveHolds(clean)
         for _,n in ipairs(sources) do qt[n]=clean[n];invalidate(n) end
         fs.delete("grid-active.json")
         ds.gridRecovery=nil;extras.gridIssue=nil;extras.refresh=true;rc=P.blocked()
@@ -7248,8 +7130,7 @@ function extras.recoverGrid()
         extras.gridIssue=tostring(why)
     end
 end
-P.loadWork()
-P.restoreScan()
+P.recoverMachines()
 P.review()
 local h={rx,loop,ui,extras.capacityWorker};h[#h+1]=extras.scanWorker;h[#h+1]=extras.gridWorker;h[#h+1]=extras.stockWorker;h[#h+1]=extras.watchdog;for i=1,math.min(32,math.max(1,cf.transferWorkers or 16)) do h[#h+1]=worker end
 parallel.waitForAny(table.unpack(h))
