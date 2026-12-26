@@ -283,8 +283,16 @@ local function failure(d)
  local k,n,q=d[1],d[2],d[3]
  if (k=="ingredients" or k=="recipe") and type(n)=="string" then
   return "Missing "..resource(n,q or "?").."; add stock or register a recipe."
+ elseif k=="quarantined" then
+  return "Quarantined "..tostring(n)..(q and " - "..q or "")..(d[4] and " (needed for "..d[4]..")" or "")
+ elseif k=="busy" then return tostring(n or "Peripheral").." is busy"..(q and " - "..q or "")
+ elseif k=="reserved" then return tostring(n or "Peripheral").." is reserved"..(q and " - "..q or "")
+ elseif k=="interrupted" then return "Order interrupted. "..tostring(n)
+ elseif k=="recovering" then return "Recovering "..tostring(n)..". "..tostring(q or "")
+ elseif k=="already_requested" then return "An order for "..tostring(n).." is already running."
+ elseif k=="invalid" and n then return tostring(n)
  elseif k=="machines" then
-  return "No suitable crafting device for "..tostring(n).." ("..(type(q)=="table" and table.concat(q,", ") or tostring(q)).."). Check turtles, crafters, buffer, relay and quarantine."
+  return "No available machine for "..tostring(n).." ("..(type(q)=="table" and table.concat(q,", ") or tostring(q)).."). "..tostring(d[4] or "Check the wired connection.")
  elseif k=="plan_changed" then return "Ingredients or recipes changed since confirmation. Run submit again to review a fresh plan."
  elseif k=="storage_capacity" or k=="fluid_storage_capacity" then return "Insufficient output storage for "..tostring(n).." (additional capacity: "..tostring(q)..")."
  elseif k=="machine_capacity" then return "No compatible machine can hold a batch of "..tostring(n).."."
@@ -292,12 +300,11 @@ local function failure(d)
  elseif k=="recipe_missing" then return "Recipe storage files are missing. Reconnect recipe disks. "..textutils.serialiseJSON(d)
  elseif k=="recipe_storage" then return "Controller could not read recipe storage."
  elseif k=="training" then return "Recipe scanning is active. Finish or cancel it first."
- elseif k=="busy" then return "Controller busy. Try again."
  elseif k=="queue_full" then return "Crafting queue is full."
  elseif k=="timeout" then return "Controller did not respond."
- elseif k=="unknown" then return "Order not found (not received, expired history, or controller restarted)."
+ elseif k=="unknown" then return "Order not found. Check the ID and recent history."
  elseif k=="tbox_missing" then return "TBOX unavailable. "..tostring(n or "Configure the shared TBOX.")
- elseif k=="offline" then return "Storage offline: "..tostring(n)
+ elseif k=="offline" then return tostring(n).." is offline or unreadable."
  elseif k=="cancelled" then return "Order cancelled"..(n and ": "..tostring(n) or "")
  end
  return textutils.serialiseJSON(d)
@@ -327,6 +334,10 @@ end
 local function showTask(r)
  assert(type(r)=="table" and type(r.id)=="string" and type(r.state)=="number","Invalid order status")
  local line="Order "..r.id.." "..tostring(r.status)
+ for _,machine in ipairs(r.machines or {}) do
+  if machine.waiting then line=line.." - "..tostring(machine.waiting) end
+ end
+ if r.waiting then line=line.." - "..failure(r.waiting) end
  if r.position then line=line.." (#"..r.position..")" end
  if r.jobs then line=line.." ("..r.jobs.done.."/"..r.jobs.total.." jobs)" end
  if type(r.awaiting)=="table" then line=line.." - waiting for "..table.concat(r.awaiting,", ") end
@@ -351,7 +362,7 @@ return function(c,...)
  local api=require("api")
  local function call(...)
   local r,e=api.call(...)
-  if not r then error(type(e)=="table" and textutils.serialiseJSON(e) or tostring(e),0) end
+  if not r then error(failure(e),0) end
   return r
  end
  local ticket,watch
@@ -359,6 +370,7 @@ return function(c,...)
   local line=showTask(r);if line~=previous then print(line) end
   if r.state==0 then error(failure(r.detail),0) end
   if r.state==2 and r.delivery then
+   if r.delivery.uncertain then error(tostring(r.delivery.reason),0) end
    print("TBOX delivery: "..tostring(r.delivery.moved).."/"..r.count)
    if r.delivery.moved~=r.count then error("Crafting completed, but TBOX delivery incomplete: "..tostring(r.delivery.reason or "Check TBOX"),0) end
   end
