@@ -81,7 +81,7 @@ local function free(p)
 if fs.isReadOnly(p) then return 0 end
 local a=fs.getFreeSpace(p);return type(a)=="number" and a or a=="unlimited" and math.huge or 0
 end
-local function reserve()return math.max(16384,#textutils.serialiseJSON(ix or {})+4096,fs.exists("network.json") and fs.getSize("network.json")+4096 or 0) end
+local function reserve()return math.max(16384,fs.exists("work.json") and fs.getSize("work.json")+8192 or 0,#textutils.serialiseJSON(ix or {})+4096,fs.exists("network.json") and fs.getSize("network.json")+4096 or 0) end
 local function usable(v)return math.max(0,free(v[2])-(v[1]==false and reserve() or 0)-512) end
 local function room(n)
 if free("")<reserve() then return false end
@@ -488,10 +488,9 @@ end
 local powered
 local function run(a)
 if a=="recover" then
-for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active","grid-active.json"}) do if fs.exists(n) then fs.delete(n) end end
+for _,n in ipairs({"quarantine.json","quarantine.json.bak","quarantine.json.tmp","active","active.tmp","active.bak","grid-active.json","work.json","work.json.bak","work.json.tmp"}) do if fs.exists(n) then fs.delete(n) end end
 end
-local rc=fs.exists("active")
-if rc then lg("Recovery required: startup recover") end
+local rc=fs.exists("active") or fs.exists("active.tmp") or fs.exists("active.bak")
 local cf=rd("network.json",'{"itemContainers":{},"fluidContainers":{},"machines":{},"cap":{},"stack":{},"machinePollInterval":1,"timeout":300,"orderTimeout":3600,"limit":4096,"maxQueues":4,"maxPending":128,"diskDrives":{}}')
 local bk=bank(function()return cf end)
 if type(cf.machinePollInterval)~="number" or cf.machinePollInterval<.05 then cf.machinePollInterval=1 end
@@ -505,7 +504,7 @@ if #m==2 and type(m[1])=="string" and (m[2]==0 or m[2]==1) then m[2]=nil;ch=true
 end end
 if not cf.maxQueues or not cf.maxPending then cf.maxQueues=cf.maxQueues or 4;cf.maxPending=cf.maxPending or 128;wr("network.json",cf) end
 local sp,tx,op={}, {},false
-local m=assert(peripheral.find("modem",function(_,v)return v.getNameLocal and not v.isWireless() end))
+local m,tn
 -- Nested poll, transfer, scanner and capacity workers share one event budget.
 -- Signal only on contention, and always return a permit after a peripheral error.
 local running,waiting=0,false
@@ -571,7 +570,22 @@ end
 return value
 end
 bk.call=pc
-local tn=assert(m.getNameLocal(),"Wired modem not enabled")
+function ioState.connect()
+    local found=peripheral.find("modem",function(_,v)
+        if not v.getNameLocal or v.isWireless() then return false end
+        local ok,name=pcall(v.getNameLocal)
+        if not ok or not name or tn and name~=tn then return false end
+        for _,channel in ipairs({1818,1820,1778,1822}) do
+            if not pcall(v.open,channel) then return false end
+        end
+        tn=name;return true
+    end)
+    if found then m=found;return true end
+end
+if not ioState.connect() then
+    if print then print("Waiting for an enabled wired modem...") end
+    repeat sleep(.5) until ioState.connect()
+end
 -- Keep lanes busy as calls finish. Drain every issued call before propagating
 -- an error, including nested batches. A single move needs no extra coroutine.
 local function pj(t)
@@ -1243,6 +1257,90 @@ local keep=extras.protected
 -- Independently taught copies of the same processing pattern may use
 -- different selectors. Share their providers, never their reservations.
 local P={cursor={},idle={}}
+-- Automatic isolation is per physical endpoint. Operator holds and
+-- unconfirmed writes to storage require an explicit decision.
+P.scanLocks={};P.scans={};P.cleanSince={};P.conditions={};P.reasons={}
+function P.blocked()
+    for k in pairs(ds) do if k~="gridRecovery" then return true end end
+    return false
+end
+function P.busy(n)
+    if not n then return end
+    if lk[n] then return {"busy",n,"processing an order"} end
+    if P.scanLocks[n] then return {"busy",n,"being scanned"} end
+    if n==P.delivering then return {"busy",n,"receiving an order"} end
+    if n==cf.commandBox and P.boxOwner then return {"busy",n,"transferring a sample"} end
+end
+function P.status(n)
+    if qt[n] then
+        local why=P.reasons[n]
+        if not why then
+            if not peripheral.isPresent(n) then why="disconnected"
+            elseif qt[n]=="machine" then why="awaiting inventory checks"
+            elseif qt[n]=="turtle" then why="awaiting an idle turtle"
+            else why=tostring(qt[n]) end
+        end
+        return {"quarantined",n,why}
+    end
+    return P.busy(n)
+end
+function P.problem(names)
+    local q,b={},{}
+    for n in pairs(names) do
+        if qt[n] then q[#q+1]=n elseif P.busy(n) then b[#b+1]=n end
+    end
+    if #q==1 then return P.status(q[1]) end
+    if #q>0 then
+        table.sort(q)
+        local reasons={}
+        for _,n in ipairs(q) do reasons[#reasons+1]=n.." ("..P.status(n)[3]..")" end
+        return {"quarantined",table.concat(q,", "),table.concat(reasons,", ")}
+    end
+    if #b>0 then table.sort(b);return P.busy(b[1]) end
+end
+function P.isolate(n,reason,m)
+    if not n then return end
+    qt[n]=qt[n] or reason;P.checks[n]=nil;P.cleanSince[n]=nil;P.reasons[n]=nil
+    if m and m.base and not (P.conditions[n] and P.conditions[n].manual) then
+        local c={items={},fluids={},protected={}}
+        for i,port in ipairs(m.v) do if port==n then
+            if i<=2 then
+                c.inventory=true
+                for _,s in ipairs(((m.r or {})[9] or {})[i] or {}) do c.protected[tostring(s)]=true end
+                for s,x in pairs(m.base[i]) do c.items[tostring(s)]={x.name,x.count,x.nbt} end
+            else
+                c.tank=true
+                for k,a in pairs(m.base[i]) do c.fluids[k]=a end
+            end
+        end end
+        P.conditions[n]=c
+    end
+    P.changed=true
+end
+function P.diagnose(r,k,reason)
+    local seen={}
+    for _,key in ipairs(r[1]) do
+        if key=="turtle" then
+            for n in pairs(ts) do seen[n]=true end
+            for n,why in pairs(qt) do if why=="turtle" or extras.vanilla(n) then seen[n]=true end end
+            for _,n in ipairs(extras.grids) do seen[n]=true end
+            if cf.buffer then seen[cf.buffer]=true end
+            if extras.relay then seen[extras.relay]=true end
+        else
+            for n,g in pairs(mn) do for _,v in ipairs(g) do if mt(key,n,v) then
+                for _,p in ipairs(v) do if p then seen[p]=true end end
+            end end end
+            for n in pairs(qt) do if mt(key,n,{n}) then seen[n]=true end end
+        end
+    end
+    local issue=P.problem(seen)
+    if issue then issue[4]=k;return issue end
+    if r[1][1]=="turtle" and fs.exists("grid-active.json") and not extras.gridInFlight then
+        return {"recovering",cf.buffer or "craft buffer",extras.gridIssue or reason or "Waiting for grid recovery"}
+    end
+    return {"machines",k,r[1],reason}
+end
+
 function P.isDepot(name)
     local base=name and name:gsub("_%d+$","")
     return base=="create:depot" or base=="depot"
@@ -1630,7 +1728,7 @@ end end
 for _,n in ipairs(sf) do for k,v in pairs(ss.fluid[n]) do mk("~"..k,n,0,v,t,ih) end end
 if target then
 -- Compare a stock rule with fresh unreserved quantities on the controller.
-for _,o in pairs(qs) do if o[17][2]==k then return nil,{"busy",k} end end
+for _,o in pairs(qs) do if o[17][2]==k then return nil,{"already_requested",k} end end
 local have=0
 for _,entry in ipairs(t) do if entry[1]==k then have=have+entry[2] end end
 if automatic then
@@ -1717,9 +1815,9 @@ local x,y,z,w=#u,#t,#j,#b
 local ok=true
 local mc=0;local sn={}
 for _,m in ipairs(r[1]) do
-if m=="turtle" then for n,v in pairs(ts) do if not sn[n] and not st[n] and not qt[n] and not rr[n] and (v[1] or lk[n]) and os.epoch("utc")-v[2]<5000 and peripheral.hasType(n,"inventory") then sn[n]=true;mc=mc+1 end end
+if m=="turtle" then for n,v in pairs(ts) do if not sn[n] and not st[n] and not qt[n] and not P.scanLocks[n] and not rr[n] and (v[1] or lk[n]) and os.epoch("utc")-v[2]<5000 and peripheral.hasType(n,"inventory") then sn[n]=true;mc=mc+1 end end
 else for n,g in pairs(mn) do for _,v in ipairs(g) do
-local ok=mt(m,n,v) and online(v) and (#r[3]==0 or v[1]) and (#r[4]==0 or v[3]) and (fl(k) and v[4] or not fl(k) and v[2]);for _,n in ipairs(v) do if n and (qt[n] or sn[n]) then ok=false end end
+local ok=mt(m,n,v) and online(v) and (#r[3]==0 or v[1]) and (#r[4]==0 or v[3]) and (fl(k) and v[4] or not fl(k) and v[2]);for _,n in ipairs(v) do if n and (qt[n] or P.scanLocks[n] or sn[n]) then ok=false end end
 if ok then mc=mc+1;for _,n in ipairs(v) do if n then sn[n]=true end end end
 end end end
 end
@@ -1728,7 +1826,7 @@ mc=mc+gridCount
 local out=r[2];for _,v in ipairs(r[8] or {}) do if v[1]==k then out=out+v[2] end end
 local ct=math.ceil(a/out);local bm=1
 if ct>64*(cf.limit or 4096) then ok=false;er={"planning_limit",k,a} end
-if mc==0 then ok=false;er={"machines",k,r[1],gridReason} end
+if mc==0 then ok=false;er=P.diagnose(r,k,gridReason) end
 local tu=#r[1]==1 and r[1][1]=="turtle"
 local ip,fp,demands,stackLimits={},{},{},{}
 local function reserve(name,amount,slot,q)
@@ -1818,10 +1916,12 @@ depth=depth+1
 pools[k]=pools[k] or P.choices(db[k],k)
 local choices=pools[k]
 
+local unavailable
 for _,r in ipairs(choices) do
 if attempt(k,a,s,b,r) then depth=depth-1;return true end
+if er and (er[1]=="quarantined" or not unavailable and er[1]=="busy") then unavailable=er end
 end
-local firstError=er
+local firstError=er and er[1]=="machines" and unavailable or er
 
 
 if #choices>1 then
@@ -1922,7 +2022,7 @@ for _,n in ipairs(live) do if not expected[n] then return false end end
 return true
 end
 function extras.turtleReady(n,v)
-return v and v[1] and not st[n] and not qt[n] and not lk[n] and not rr[n]
+return v and v[1] and not st[n] and not qt[n] and not P.scanLocks[n] and not lk[n] and not rr[n]
 and os.epoch("utc")-v[2]<5000 and peripheral.hasType(n,"inventory")
 end
 function extras.role(n)
@@ -2009,12 +2109,14 @@ if cf.firstRelay~=order[1] then cf.firstRelay=order[1];changed=true end
 extras.relayOrder=order;extras.relay=order[1];extras.grids=grids
 if changed then rg();wr("network.json",cf) end
 end
-function extras.gridCount(r)
+function extras.gridCount(r,owner)
 if #r[1]~=1 or r[1][1]~="turtle" then return 0 end
 for _,x in ipairs(r[3]) do for i=3,#x,2 do if x[i]~=1 then return 0,"Vanilla crafter requires one item per recipe cell" end end end
 if not extras.relay or not peripheral.isPresent(extras.relay) then return 0,"No connected redstone relay" end
 if not cf.buffer then return 0,"Craft buffer not configured (peripheral set buffer)" end
-if fs.exists("grid-active.json") and not extras.gridInFlight then return 0,"Interrupted craft: restart controller to recover shared buffer" end
+if fs.exists("grid-active.json") and not extras.gridInFlight then return 0,"Interrupted craft: awaiting automatic recovery of shared buffer" end
+if P.scanLocks[cf.buffer] and P.scanLocks[cf.buffer]~=owner then return 0,"Craft buffer in use by scan" end
+if qt[extras.relay] then return 0,"Relay quarantined: "..extras.relay end
 if qt[cf.buffer] then return 0,"Craft buffer quarantined: "..cf.buffer end
 if not peripheral.isPresent(cf.buffer) then return 0,"Craft buffer disconnected: "..cf.buffer end
 -- Admission checks known membership, not a momentary inventory response.
@@ -2025,6 +2127,7 @@ for _,n in ipairs(grids) do if not peripheral.isPresent(n) then stale=true;break
 if stale then grids=extras.crafterNames() end
 if #grids==0 then return 0,"No connected vanilla crafter" end
 for _,n in ipairs(grids) do
+if P.scanLocks[n] and P.scanLocks[n]~=owner then return 0,"Crafter in use by scan: "..n end
 if qt[n] then return 0,"Crafter quarantined: "..n end
 end
 return #grids,nil,grids
@@ -2276,8 +2379,9 @@ function P.lower(base,now)
         for k,b in pairs(base[i]) do
             local x=now[i][k]
             if i<=2 then
-                if P.same(b,x) then b.count=math.min(b.count,x.count) else base[i][k]=nil end
-            else base[i][k]=math.min(b,x or 0) end
+                if not P.same(b,x) then base[i][k]=nil;P.changed=true
+                elseif x.count<b.count then b.count=x.count;P.changed=true end
+            elseif (x or 0)<b then base[i][k]=x or 0;P.changed=true end
         end
     end
 end
@@ -2617,7 +2721,7 @@ end
 
 local function clean(j,v,t,snapshot)
 local r,k=j[1],t[j[2]][1]
-for _,n in ipairs(v) do if n and (lk[n] or qt[n] or not v[5] and ts[n]) then return false end end
+for _,n in ipairs(v) do if n and (lk[n] or P.scanLocks[n] or qt[n] or not v[5] and ts[n]) then return false end end
 if v[5] then
 if v.vanilla then
 -- A turtle that became idle since candidate collection still wins.
@@ -2692,6 +2796,7 @@ function extras.gridEnd(g,ok,why,clean)
 local j=g.j
 if j[10]~=nil then return end
 j[10]=ok and 1 or 0;j[18]=why;j.recovered=clean
+if ok and j[9] then j.confirmed=true;P.saveWork() end
 if not ok then j.workerReceipts=g.receipts end
 os.queueEvent("schedule")
 end
@@ -2775,7 +2880,7 @@ assert(next(cells),"No grid ingredients")
 end
 -- From this point only a verified rollback or a verified drain can mark
 -- this batch clean. Never quarantine jobs which have not moved anything.
-assert(not fs.exists("grid-active.json"),"Interrupted craft: restart controller to recover shared buffer")
+assert(not fs.exists("grid-active.json"),"Interrupted craft: awaiting automatic recovery of shared buffer")
 local inputs={}
 for _,x in ipairs(stage) do inputs[#inputs+1]={crafter=x[3],slot=x[4],name=x[6],nbt=x.nbt,expectNBT=x.expectNBT==true} end
 -- Write and read back BEFORE any inventory move or rising edge. A partial
@@ -3170,6 +3275,11 @@ for _,p in ipairs(z[9]) do tr({z[2],z[7],p[1],p[2],p[3],z[5]}) end
 end
 if ph=="b" then z[10]=se[z[2]] end
 j.pending=z
+j.confirmed=nil
+if not P.saveWork() then
+    j.notSent=true;j.pending=nil;j[10]=0;j[18]="Could not save transfer intent. Check controller disk space."
+    return
+end
 extras.dispatch(j)
 end
 local function worker()
@@ -3188,6 +3298,7 @@ local calls={}
 for _,x in ipairs(jobs) do
 calls[#calls+1]=function()
     local ok,result=pcall(P.depotTransfer,x[4],x[2])
+    P.record(x[4],ok,result)
     extras.release(x[4]);aq[#aq+1]={x[1],ok,result}
     if #aq==1 then os.queueEvent("schedule") end
 end
@@ -3195,6 +3306,7 @@ end
 pj(calls)
 else
 local ok,result=pcall(mv,moves,phase)
+local recorded=false
 for _,x in ipairs(jobs) do
 local receipt={}
 if ok and not x.skip then
@@ -3204,9 +3316,11 @@ if result.errors and result.errors[at] then receipt.error=receipt.error or resul
 if result.unknown and result.unknown[at] then receipt.unknown=true end
 end
 end
+if P.record(x[4],ok,receipt,true) then recorded=true end
 extras.release(x[4]);aq[#aq+1]={x[1],ok,ok and receipt or result}
 if #aq==1 then os.queueEvent("schedule") end
 end
+if recorded then P.saveWork() end
 end
 end
 end
@@ -3367,6 +3481,22 @@ function P.drive(o,j,nt)
     local m=j.provider
     if m.head then if o[14] then o[10]=o[14] end;return false end
     if P.complete(j) then P.handoff(j);return true end
+    if not o[14] and not j.stop and not j.read and not m.frame and nt>=(m.due or 0) then
+        local function online(n,slot)
+            if not n then return true end
+            if qt[n] then
+                m.due=nt+P.interval();m.readError="Quarantined "..n.." - "..(P.reasons[n] or tostring(qt[n]));return false
+            end
+            if not peripheral.hasType(n,slot==0 and "fluid_storage" or "inventory") then
+                m.due=nt+P.interval();m.readError="Waiting for "..n;return false
+            end
+            return true
+        end
+        for i,n in ipairs(m.v) do if not online(n,i>2 and 0 or 1) then return false end end
+        for _,src in ipairs(m.sources) do if src[5]>0 and not online(src[1],src[2]) then return false end end
+        for _,w in ipairs(j[17]) do for _,p in ipairs(w[4]) do if p[3]>0 and not online(p[1],p[2]) then return false end end end
+        if m.stage and not online(m.stage.n,m.stage.s) then return false end
+    end
     if not m.frame then
         if not j.read and nt<(m.due or 0) and not o[14] then return false end
         local ok,ready,data=pcall(extras.collect,j,function() return P.read(m.v) end)
@@ -3413,9 +3543,7 @@ function P.drive(o,j,nt)
 end
 local function start(o,j,v)
 local r,t=j[1],o[1]
--- Grid pulses have their own durable journal. Mixed orders still require
--- legacy recovery as soon as a processing machine or turtle starts.
-if not v.vanilla and not o[9] then local f=assert(fs.open("active","w"));f.close();o[9]=true end
+-- send() records the order before the first physical transfer.
 if not j.provider or not j.provider.head then
     for _,n in ipairs(v) do if n then lk[n]=j end end
 end
@@ -3463,6 +3591,7 @@ end
 -- A started worker owns its receipt until it has drained its parallel calls.
 end
 function extras.account(o,j,nt,stopping)
+j.accounting=true;j.confirmed=nil;P.changed=true
 if j[14]=="b" then
 for _,x in ipairs(j[15]) do invalidate(x[1]) end
 for _,w in ipairs(j[17]) do for _,v in ipairs(w[4]) do invalidate(v[1]) end end
@@ -3526,6 +3655,7 @@ w[4]={}
 end
 j.workerDone=true
 end
+j.accounting=nil
 if type(result)=="table" and result.error then if j.provider and result.unknown then j.provider.uncertain=true end;error(result.error,0) end
 end
 local function poll(o,j)
@@ -3550,6 +3680,10 @@ return
 end
 end
 if j[9] then extras.account(o,j,nt,o[14]) end
+if j.restoredReceipt then
+    j.restoredReceipt=nil
+    if j.provider then j.provider.due=0 end
+end
 if not v[5] then
     if not P.drive(o,j,nt) then return end
     j.provider=nil
@@ -3562,7 +3696,7 @@ end
 local function rebuild()
 rs,sp={},{}
 for _,o in pairs(qs) do
-for _,l in ipairs(o[1]) do for _,p in ipairs(l[4]) do rv(l[1],p,p[3]) end end
+for _,l in pairs(o[1]) do for _,p in ipairs(l[4]) do rv(l[1],p,p[3]) end end
 for _,j in ipairs(o[2]) do
 if j[21] then for _,x in ipairs(j[21]) do if x[5]>0 then rv(x[6],x[7],x[5]) end end
 elseif j[9] and j[14]=="b" then for _,x in ipairs(j[15]) do rv(x[6],x[7],x[5]) end end
@@ -3589,10 +3723,25 @@ return h
 end
 local function task(v,o,s,e,nt)
 local h=o and stat(o) or stq(v[2],v[3]);local w=h.awaiting;h.awaiting=nil
-local x={id=v[1],item=v[2],count=v[3],automatic=v[10],state=s,createdAt=v[6],deadline=v[5],replyChannel=v[4],progress=h,awaiting=w,detail=e}
+local x={id=v[1],item=v[2],count=v[3],automatic=v[10],waiting=s==3 and v.waiting or nil,state=s,createdAt=v[6],deadline=v[5],replyChannel=v[4],progress=h,awaiting=w,detail=e}
 x.status=({[0]="failed","active","completed","queued","cancelling"})[s]
 if s==0 and type(e)=="table" and e[1]=="cancelled" then x.status="cancelled" end
-if s==1 and w then x.status="awaiting" end
+if s==1 and w then
+    x.status="awaiting"
+    for _,i in ipairs(o[4]) do
+        local j=o[2][i]
+        local why=P.diagnose(j[1],o[1][j[2]][1])
+        if why[1]=="quarantined" then
+            local possible=false
+            for _,v in ipairs(cand(j[1])) do
+                local ready=true
+                for _,n in ipairs(v) do if n and qt[n] then ready=false end end
+                if ready then possible=true;break end
+            end
+            if not possible then x.waiting=why;break end
+        end
+    end
+end
 x.startedAt=o and o[6] or nil;x.finishedAt=(s==0 or s==2) and nt or nil
 x.elapsedMs=o and math.max(0,nt-o[6]) or 0;x.waitMs=math.max(0,(x.startedAt or nt)-v[6]);x.ageMs=math.max(0,nt-v[6])
 if o then
@@ -3600,19 +3749,236 @@ x.materials=o[18]
 local z=s==0 or s==2
 x.jobs={total=#o[2],done=#o[2]-o[3],ready=z and 0 or #o[4],running=0};x.machines={};x.runningItems={}
 if not z then for i in pairs(o[7]) do for _,w in ipairs(o[2][i][17]) do local n=o[1][w[1]][1];local left=0;for _,p in ipairs(w[4]) do left=left+p[3] end;x.runningItems[n]=(x.runningItems[n] or 0)+left end end end
-if not z then for i in pairs(o[7]) do local j=o[2][i];local v=j[6] or {};x.jobs.running=x.jobs.running+1;x.machines[#x.machines+1]={item=o[1][j[2]][1],id=v[5] or v[2] or v[4] or v[1],endpoints=v,phase=j[14],batch=j[12]} end end
+if not z then for i in pairs(o[7]) do local j=o[2][i];local v=j[6] or {};x.jobs.running=x.jobs.running+1;x.machines[#x.machines+1]={item=o[1][j[2]][1],id=v[5] or v[2] or v[4] or v[1],endpoints=v,phase=j[14],batch=j[12],waiting=j.provider and j.provider.readError} end end
 x.jobs[z and "stopped" or "pending"]=x.jobs.total-x.jobs.done-x.jobs.running-x.jobs.ready
 end
 return x
 end
 local function hist(id,b,s,h,e,x)
+P.changed=true
 if not ht[id] then hq[#hq+1]=id end
 ht[id]={b,s,h,e,x}
 while #hq>math.max(0,math.floor(tonumber(cf.statusHistory) or 128)) do ht[table.remove(hq,1)]=nil end
 end
--- A provider never owns pre-existing contents. Return only confirmed
--- inputs above the baseline, to the original source slot or tank. If a
--- peripheral refuses extraction or a write is uncertain, keep it isolated.
+-- Preserve sparse numeric keys and shared lot/source references. The
+-- checkpoint is plain data, with no executable Lua or coroutine state.
+function P.packWork(root,skip)
+    local rows,refs={},{}
+    local function field(v)
+        if type(v)~="table" then
+            assert(type(v)=="number" or type(v)=="string" or type(v)=="boolean","Invalid checkpoint field")
+            return v
+        end
+        if refs[v] then return {refs[v]} end
+        local i=#rows+1;local row={}
+        refs[v]=i;rows[i]=row
+        local omit=skip[v]
+        for k,x in pairs(v) do
+            if not (omit and omit[k]) then
+                row[#row+1]=field(k)
+                row[#row+1]=field(x)
+            end
+        end
+        return {i}
+    end
+    field(root)
+    return {version=1,rows=rows}
+end
+function P.unpackWork(data)
+    assert(data.version==1 and type(data.rows)=="table" and #data.rows>0,"Unsupported work journal")
+    local tables={}
+    for i=1,#data.rows do tables[i]={} end
+    local function field(v)
+        if type(v)=="table" then return assert(tables[v[1]],"Invalid work reference") end
+        return v
+    end
+    for i,row in ipairs(data.rows) do
+        assert(type(row)=="table" and #row%2==0,"Malformed work record")
+        for j=1,#row,2 do tables[i][field(row[j])]=field(row[j+1]) end
+    end
+    return tables[1]
+end
+function P.writeWork()
+    local skip={}
+    for _,o in pairs(qs) do
+        -- Unused stock can dwarf the actual order. Preserve lot indices for
+        -- the jobs that reference them, without checkpointing the whole vault.
+        local unused={}
+        for i,lot in pairs(o[1]) do
+            if lot[5]==0 and lot[2]==lot[3] then unused[i]=true end
+        end
+        skip[o[1]]=unused
+        skip[o[17]]={[7]=true} -- consumed preview token
+        for _,j in ipairs(o[2]) do
+            for _,x in ipairs(j[3]) do unused[x[1]]=nil end
+            skip[j]={read=true,pending=true,wants=true,writing=true,[20]=true,
+                     [15]=not j[9],[18]=true}
+            if j.provider then skip[j.provider]={frame=true,open=true,used=true,first=true} end
+        end
+    end
+    -- Retain a bounded receipt history for status queries after a reboot.
+    local recent={}
+    for i=math.max(1,#hq-15),#hq do
+        local id=hq[i]
+        local record=ht[id]
+        if record then
+            recent[#recent+1]={id,record}
+            if record[5] then skip[record[5]]={materials=true} end
+        end
+    end
+    local stores={}
+    if #cq>0 then
+        for _,n in ipairs(it) do stores[n]="inventory" end
+        for _,n in ipairs(ft) do stores[n]="fluid_storage" end
+    end
+    local root={active=qs,queue=cq,recent=recent,checks=P.conditions,serial=sn,epoch=ce,stores=stores}
+    wr("work.json",P.packWork(root,skip))
+    if fs.exists("work.json.bak") then fs.delete("work.json.bak") end
+end
+function P.saveWork()
+    if ds.journal then return false end
+    local ok,why=pcall(P.writeWork)
+    if ok then P.changed=nil;return true end
+    ds.journal=true;rc=true
+    lg("Cannot save work.json. Check free space and the last transfer. "..tostring(why))
+    return false
+end
+function P.record(job,ok,receipt,grouped)
+    if not job.provider or not job[9] then return end
+    if ok and type(receipt)=="table" and not receipt.error and not receipt.unknown then
+        for i=1,#job[15] do
+            local amount=receipt[i]
+            if type(amount)~="number" or amount<0 or amount>job[15][i][5] then return end
+        end
+        job.confirmed=receipt
+        if not grouped then P.saveWork() end
+        return true
+    end
+end
+function P.restoreWork(root)
+    assert(type(root.active)=="table" and type(root.queue)=="table" and type(root.checks)=="table","Bad checkpoint")
+    local nt=os.epoch("utc")
+    P.conditions=root.checks
+    sn=math.max(sn,root.serial or 0);ce=math.max(ce,root.epoch or 0)
+    for n in pairs(P.conditions) do if not qt[n] then P.conditions[n]=nil end end
+    for _,entry in ipairs(root.recent) do
+        local v=entry[2];hist(entry[1],v[1],v[2],v[3],v[4],v[5])
+    end
+    for _,v in ipairs(root.queue) do
+        v.restored=true;v.stores=v.stores or root.stores;v.retry=nil;cq[#cq+1]=v
+    end
+    local stopped,byJob={},{}
+    for id,o in pairs(root.active) do
+        assert(o[17][1]==id and type(o[2])=="table" and not ht[id],"Inconsistent order ID")
+        if o[10] or o.closing then stopped[id]="Order was stopping during disconnect" end
+        for _,j in ipairs(o[2]) do
+            byJob[j]=id
+            if j[5]==1 then
+                if not j.provider then
+                    if j[14]~="b" or not j[9] or j.confirmed~=true then
+                        stopped[id]="Interrupted craft. Check returned ingredients and output before resubmitting."
+                    end
+                elseif j[9] and not j.confirmed or j.accounting or j.provider.uncertain then
+                    stopped[id]="Transfer not confirmed. Inspect "..tostring(j[6][1] or j[6][3]).." before resubmitting."
+                end
+            end
+        end
+    end
+    -- Sharing a machine also shares the output ordering obligation.
+    local changed=true
+    while changed do
+        changed=false
+        for id,o in pairs(root.active) do if not stopped[id] then
+            for _,j in ipairs(o[2]) do
+                local p=j.provider
+                local peer=p and (p.head or p.tail)
+                if peer and (not byJob[peer] or stopped[byJob[peer]]) then
+                    stopped[id]="Interrupted shared machine order";changed=true
+                end
+            end
+        end end
+    end
+    for id,o in pairs(root.active) do
+        if stopped[id] then
+            for _,j in ipairs(o[2]) do if j[5]==1 then
+                if j.provider then
+                    for _,n in ipairs(j[6]) do if n then P.isolate(n,"interrupted transfer",j.provider) end end
+                elseif not j[6].vanilla then P.isolate(j[6][5],"turtle") end
+            end end
+            local reason={"interrupted",stopped[id]}
+            hist(id,o[5],0,stat(o),reason,task(o[17],o,0,reason,nt))
+            lg(id.." "..stopped[id])
+        else
+            qs[id]=o;o[4]={};o[7]={};o[13]=nil;o[16]=nil;o.gridSince=nt
+            local left=0
+            for i,j in ipairs(o[2]) do
+                if j[5]~=2 then left=left+1 end
+                for dep in pairs(j[4]) do if o[2][dep][5]==2 then j[4][dep]=nil end end
+                if j[5]==1 then
+                    local p=j.provider
+                    assert(p and p.owner==id or not p and j[14]=="b" and j.confirmed==true,"Missing provider identity")
+                    j[7]=nt;o[7][i]=true
+                    if p then p.due=0 end
+                    if not p or not p.head then
+                        for _,name in ipairs(j[6]) do if name then
+                            assert(not lk[name] or lk[name]==j,"Overlapping machine ownership")
+                            lk[name]=j
+                        end end
+                    end
+                    -- Reconcile only known counts. Never queue an old move.
+                    if j[9] then j[10]=1;j[18]=j.confirmed;j.restoredReceipt=true;tx[j[9]]=j end
+                elseif j[5]==0 then
+                    j.offered=nil
+                    if not next(j[4]) then o[4][#o[4]+1]=i end
+                end
+            end
+            o[3]=left
+            lg("Restored order "..id)
+        end
+    end
+    if next(stopped) then wr("quarantine.json",qt) end
+    rebuild()
+    for _,o in pairs(qs) do
+        for _,j in ipairs(o[2]) do
+            local b=j.provider and j.provider.stage
+            if b then
+                assert(not rs[b.key] and not sp[b.key] and not extras.depotSlots[b.key],"Conflicting depot reservation")
+                b.writing=nil;b.wants=nil;b[7]=nt
+                assert(extras.claim(b,{{b.n,b.s,b.n,b.s,1,b.wait[1][6]}}))
+                extras.depotSlots[b.key]=true
+            end
+        end
+    end
+    rg();rf()
+    P.changed=true
+end
+function P.loadWork()
+    local file="work.json"
+    if not fs.exists(file) and not fs.exists(file..".tmp") and not fs.exists(file..".bak") then return end
+    local ok,why=pcall(function()
+        -- A missing primary during the rename window means the verified
+        -- temporary file is newer. Never fall back to a stale dispatch.
+        if not fs.exists(file) then
+            assert(fs.exists(file..".tmp"),"Missing current journal")
+            fs.move(file..".tmp",file)
+        end
+        local data=textutils.unserialiseJSON(readBytes(file),{parse_empty_array=false})
+        P.restoreWork(P.unpackWork(data))
+    end)
+    if not ok then
+        -- No partial restore is eligible for execution or result delivery.
+        for id in pairs(qs) do qs[id]=nil end
+        for i=#cq,1,-1 do cq[i]=nil end
+        for _,t in ipairs({lk,tx,extras.writers,extras.waiters,extras.depotSlots}) do
+            for k in pairs(t) do t[k]=nil end
+        end
+        rebuild()
+        ds.journal=true;rc=true
+        lg("Work journal needs inspection. No orders replayed. "..tostring(why))
+    end
+end
+-- Return only confirmed inputs above the baseline to the original slot
+-- or tank. An uncertain write or refused extraction leaves the machine held.
 function extras.returnUnused(o,j,parent)
     local m=j.provider
     if not m or j[9] or j.writing then return false end
@@ -3683,7 +4049,11 @@ function extras.returnUnused(o,j,parent)
     return consistent
 end
 local function fin(id,o,ok,e)
+if ok and o[17].delivery==cf.commandBox and o[17].delivery and P.boxOwner then return end
+local first=not o.closing
+o.closing=true;P.changed=true
 if not ok then
+if first and qs[id]==o then P.saveWork() end
 if not o[10] then o[10]=type(e)=="table" and e or {"execution",tostring(e)};lg(id.." "..textutils.serialiseJSON(o[10])) end
 local waiting=false
 for _,j in ipairs(o[2]) do if j[9] then
@@ -3725,7 +4095,7 @@ if j[5]==1 and j.provider then
             local other=qs[parent.owner]
             if other then other[10]=other[10] or {"execution","Unconfirmed shared input refund"} end
         end
-        for _,name in ipairs(j[6]) do if name and lk[name]~=j and not parent then qt[name]="machine";ch=true end end
+        for _,name in ipairs(j[6]) do if name and lk[name]~=j and not parent then P.isolate(name,"machine",j.provider);ch=true end end
     end
     if checked and recovered then j.recovered=true
     else lg("Incomplete machine rollback "..tostring(j[6][1] or j[6][3])..": "..tostring(recovered)) end
@@ -3734,7 +4104,7 @@ end
 if j[5]==1 then for _,n in ipairs(j[6] or {}) do if n and lk[n]==j then
 lk[n]=nil;extras.release(j)
 if not j.recovered and not j.workerDone and not (j.notSent and not j.fed) and not (not j.provider and j.stop and j[14]=="i" and not j.fed and j[10]==1 and type(j[18])=="table" and not j[18].error) then
-qt[n]=j[6][5] and not j[6].vanilla and "turtle" or "machine";ch=true
+P.isolate(n,j[6][5] and not j[6].vanilla and "turtle" or "machine",j.provider);ch=true
 end
 end end end
 end
@@ -3743,8 +4113,14 @@ end
 local h=stat(o);h.awaiting=nil;local e=not ok and o[10] or nil;hist(id,o[5],ok and 2 or 0,h,e,task(o[17],o,ok and 2 or 0,e,os.epoch("utc")))
 qs[id]=nil;rebuild();if next(pin) then rg();rf() end
 if ok and o[17].delivery then
-local done,result=pcall(extras.deliver,o)
-if not done then result={moved=0,reason=tostring(result)} end
+P.delivering=o[17].delivery
+if ht[id] then ht[id][5].delivery={uncertain=true,reason="Interrupted delivery. Check "..P.delivering.." before requesting more."} end
+local done,result=pcall(function()
+    assert(P.saveWork(),"Delivery stopped. Could not save work.json")
+    return extras.deliver(o)
+end)
+P.delivering=nil;P.changed=true
+if not done then result={moved=0,uncertain=true,reason=tostring(result)} end
 if ht[id] then ht[id][5].delivery=result end
 if result.moved~=o[17][3] then lg("TBOX "..id.." delivered "..result.moved.."/"..o[17][3].." "..tostring(result.reason)) end
 end
@@ -3753,7 +4129,7 @@ local k=o[17][2];extras.stockSample=nil
 if extras.io.stock[k] then extras.stockTimers[k]=not ok and {retry=os.clock()+5} or nil end
 if not ok then extras.stockNotice={id=id,item=k,failed=true} end
 elseif o[5]~=0 then pcall(m.transmit,o[5],1818,{id,ok and 2 or 0,not ok and o[10] or nil}) end
-if not next(qs) and not next(ds) and fs.exists("active") then fs.delete("active") end
+P.changed=true
 end
 local function restart(n,v,b)
 local z=v[4]
@@ -3770,7 +4146,7 @@ if not v[5] then
 extras.clients=extras.clients or {};extras.clients[n]=os.epoch("utc")
 else
 ts[n]={v[3] and not lk[n],os.epoch("utc"),v[3],sample=v[9]==true}
-if not rc and v[3] and not lk[n] and qt[n]=="turtle" then qt[n]=nil;wr("quarantine.json",qt) end
+if v[3] and qt[n]=="turtle" and not P.cleanSince[n] then P.nextCheck=0 end
 end
 end
 local function ready()
@@ -3780,14 +4156,14 @@ for _,o in pairs(qs) do if o[12] and o[12][n] then ok=false;break end end
 if ok and pcall(m.transmit,v[1],1820,{0,n,v[2]}) then rr[n]=nil end
 end
 end
-m.open(1818);m.open(1820);m.open(1778);m.open(1822)
 local nq={}
 local pl=false
 local function rx()
 while true do
 local e,n,c,b,v=os.pullEvent()
 if e=="peripheral" or e=="peripheral_detach" then
-invalidate(n);extras.attachment(n,e=="peripheral");ioState.limits[n]=nil;ioState.cool[n]=nil
+if e=="peripheral" and peripheral.hasType(n,"modem") then pcall(ioState.connect) end
+invalidate(n);P.checks[n]=nil;P.cleanSince[n]=nil;P.nextCheck=0;extras.attachment(n,e=="peripheral");ioState.limits[n]=nil;ioState.cool[n]=nil
 extras.measuring[n]=nil;extras.itemLimits[n]=nil;extras.refresh=true
 elseif e=="modem_message" and (c==1818 or c==1820 or c==1778) and #nq<512 then
 nq[#nq+1]={c,b,v};if #nq==1 then os.queueEvent("schedule") end
@@ -3809,7 +4185,7 @@ end
 local function recipe(b,v)
 local id=v[2]
 if v[1]=="getRecipes" then m.transmit(b,1818,{id,"recipes",true,textutils.serialiseJSON(db,{allow_repetitions=true})});return end
-if op or pl or next(qs) or #cq>0 or next(ds) then m.transmit(b,1818,{id,"recipes",false,{next(ds) and "recovery" or "busy"}});return end
+if op or P.blocked() then m.transmit(b,1818,{id,"recipes",false,{P.blocked() and "recovery" or "training"}});return end
 local ok,e=pcall(function()
 assert(type(v[3])=="string");local x=assert(textutils.unserialiseJSON(v[3],{parse_empty_array=false}));vd(x);rid(x,true);saveDB(x);db=x
 end)
@@ -3830,7 +4206,7 @@ local ok,why=fits(limit)
 local amount=limit
 if not ok then
 local lo,hi=0,limit-1
-if why and why[1]=="busy" then return nil,why end
+if why and (why[1]=="already_requested" or why[1]=="busy" or why[1]=="quarantined") then return nil,why end
 if why and why[1]=="plan_changed" then hi=math.min(hi,limit-(why[4] or 0)) end
 -- Check a minimum first. A missing ingredient should cost one cheap
 -- follow-up, even if the configured threshold is millions of mB.
@@ -3847,8 +4223,9 @@ v[3]=amount;v[8]=limit
 return plan(k,amount,false,nil,limit,nil,view)
 end
 local function admit(fresh)
+if P.boxOwner or ds.journal then return end
 for i=#cq,1,-1 do local v=cq[i];if exp(v[5]) then table.remove(cq,i);reject(v,{"cancelled","deadline"}) end end
-if next(ds) then for _,v in ipairs(cq) do reject(v,{"recovery"}) end;cq={};return end
+if P.blocked() then for _,v in ipairs(cq) do reject(v,{"recovery"}) end;cq={};return end
 local n=0;for _ in pairs(qs) do n=n+1 end
 if not op and not pl and #cq>0 and n<math.max(1,cf.maxQueues or 4) then
 local old=textutils.serialiseJSON({bk.full,bk.missing})
@@ -3856,7 +4233,14 @@ local ok,e=pcall(function()local d,c=bk.refresh(false);if d and c then vd(d);db=
 if old~=textutils.serialiseJSON({bk.full,bk.missing}) then os.queueEvent("recipe_storage") end
 if not ok then lg(e);for _,v in ipairs(cq) do reject(v,{"recipe_storage"}) end;cq={};return end
 end
-if #bk.missing>0 then for _,v in ipairs(cq) do reject(v,{"recipe_missing",bk.missing}) end;cq={};return end
+if #bk.missing>0 then
+    for i=#cq,1,-1 do
+        local v=cq[i]
+        if v.restored then v.waiting={"recipe_missing",bk.missing}
+        else table.remove(cq,i);reject(v,{"recipe_missing",bk.missing}) end
+    end
+    return
+end
 local view={}
 local shares={}
 for i=1,math.min(#cq,math.max(1,cf.maxQueues or 4)-n) do
@@ -3865,8 +4249,12 @@ if not v[8] and not v[9] then
 local key=v[2].."|"..v[3];shares[key]=(shares[key] or 0)+1
 end
 end
-while not next(ds) and not op and not pl and #cq>0 and n<math.max(1,cf.maxQueues or 4) do
-local v=table.remove(cq,1);local id,k,a,b=table.unpack(v)
+local remaining=#cq
+while remaining>0 and not P.blocked() and not op and not pl and #cq>0 and n<math.max(1,cf.maxQueues or 4) do
+remaining=remaining-1
+local v=cq[1];local id,k,a,b=table.unpack(v)
+if v.retry and v.retry>os.epoch("utc") then table.insert(cq,table.remove(cq,1))
+else
 pl=true;local ok,o,e=pcall(function()
 if not view.ss or v[8] then rg();rf();view={} end
 if v[9] then
@@ -3876,14 +4264,23 @@ end
 view.shares=shares[k.."|"..a]
 return plan(k,a,false,v[7],v[8],nil,view)
 end);pl=false
+table.remove(cq,1);P.changed=true
 if not ok or v[9] then view={} end
 if ok and o and exp(v[5]) then rebuild();reject(v,{"cancelled","deadline"})
-elseif ok and o then o[5],o[6],o[15],o[17]=b,os.epoch("utc"),v[5],v;qs[id]=o;n=n+1;reply(b,id,1,#o[2])
+elseif ok and o then v.retry=nil;v.waiting=nil;v.stores=nil;o[5],o[6],o[15],o[17]=b,os.epoch("utc"),v[5],v;qs[id]=o;n=n+1;reply(b,id,1,#o[2])
 else
 rebuild()
 local z=ok and e or {"planning",tostring(o)}
-if not (v[9] and fresh and fresh.id==id and ok and z and z[1]~="cancelled") then
+if v.restored and z and (z[1]=="ingredients" or z[1]=="storage_capacity" or z[1]=="fluid_storage_capacity") then
+    for name,kind in pairs(v.stores or {}) do
+        if st[name] and not peripheral.hasType(name,kind) then z={"offline",name};break end
+    end
+end
+if v.restored and z and (z[1]=="machines" or z[1]=="quarantined" or z[1]=="offline" or z[1]=="recovering" or z[1]=="busy") then
+    v.waiting=z;v.retry=os.epoch("utc")+P.interval();cq[#cq+1]=v
+elseif not (v[9] and fresh and fresh.id==id and ok and z and z[1]~="cancelled") then
 lg(id.." "..textutils.serialiseJSON(z));reject(v,z)
+end
 end
 end
 end
@@ -3903,21 +4300,132 @@ local h=ht[id];if h then if h[1]~=b or h[5].item~=v[1] or h[5].count~=v[2] then 
 local d=type(v[4])=="number" and v[4] or nil
 local q={id,v[1],v[2],b,d,nt,v[5],v[6],v[7],delivery=v.delivery}
 if exp(d) then return true,reject(q,{"cancelled","deadline"})
-elseif next(ds) then return true,reject(q,{"recovery"})
+elseif P.blocked() then return true,reject(q,{"recovery"})
 elseif not pos(v[2]) or v[2]>2147483647 then return true,reject(q,{"count",v[2]})
 elseif #bk.missing>0 then return true,reject(q,{"recipe_missing",bk.missing})
 elseif #cq>=(cf.maxPending or 128) then return true,reject(q,{"queue_full"}) end
-cq[#cq+1]=q;reply(b,id,3,#cq);local t=task(q,nil,3,nil,nt);t.position=#cq;return true,t
+cq[#cq+1]=q;P.changed=true
+if not P.saveWork() then table.remove(cq);return true,reject(q,{"recovery","Could not save order"}) end
+reply(b,id,3,#cq);local t=task(q,nil,3,nil,nt);t.position=#cq;return true,t
 end
 local function held(n)
 local p=n.."\0";for _,g in ipairs({rs,sp,extras.writers,extras.waiters}) do for k in pairs(g) do if k:sub(1,#p)==p then return true end end end
 return false
 end
+function P.checkEndpoint(n,why)
+    if P.conditions[n] and P.conditions[n].manual then return "manual hold, "..tostring(why) end
+    if why~="machine" and why~="turtle" and why~="unconfirmed transfer" and why~="interrupted transfer" then
+        return "manual hold, "..tostring(why)
+    end
+    if P.busy(n) or held(n) then return "still in use" end
+    if st[n] then return "inspect storage and clear its hold manually" end
+    if not peripheral.isPresent(n) then return "disconnected" end
+    if why=="turtle" and not extras.workerIdle(n) then return "waiting for a ready turtle heartbeat" end
+    if n==cf.buffer or extras.vanilla(n) then
+        if fs.exists("grid-active.json") or extras.gridInFlight or #extras.gridQ>0 then return "waiting for shared grid recovery" end
+        if not extras.gridConnected(extras.relay,cf.buffer,extras.grids) then return "waiting for crafter, relay and buffer" end
+        for _,name in ipairs(extras.grids) do if lk[name] or P.scanLocks[name] then return "shared grid in use" end end
+        for _,method in ipairs(peripheral.getMethods(extras.relay) or {}) do
+            if method=="getOutput" then
+                for _,side in ipairs({"top","bottom","left","right","front","back"}) do
+                    if pc(extras.relay,"getOutput",side)~=false then return "relay still powered" end
+                end
+                break
+            end
+        end
+    end
+    local c=P.conditions[n] or {}
+    local inv=peripheral.hasType(n,"inventory")
+    local tank=peripheral.hasType(n,"fluid_storage")
+    if not inv and not tank or c.inventory and not inv or c.tank and not tank then return "missing peripheral capability" end
+    if inv and (c.inventory or not c.tank) then
+        local size=pc(n,"size")
+        local list=pc(n,"list")
+        if not pos(size) or type(list)~="table" then return "inventory unreadable" end
+        for s,x in pairs(list) do
+            if not pos(s) or s>size or type(x)~="table" or type(x.name)~="string" or not pos(x.count) then return "invalid inventory data" end
+            local before=c.items and c.items[tostring(s)]
+            local protected=not (extras.vanilla(n) or n==cf.buffer or why=="turtle") and (keep({}, {}, n,s) or (c.protected or {})[tostring(s)])
+            if not protected and not (before and before[1]==x.name and before[3]==x.nbt and x.count<=before[2]) then
+                return "slot "..s.." contains "..x.count.." "..x.name
+            end
+        end
+    end
+    if tank and (c.tank or not c.inventory) then
+        local raw=pc(n,"tanks")
+        if type(raw)~="table" then return "tanks unreadable" end
+        local totals={}
+        for _,x in pairs(raw) do
+            if type(x)~="table" or type(x.amount)~="number" or x.amount<0 or x.amount>0 and type(x.name)~="string" then return "invalid tank data" end
+            if x.amount>0 then totals[x.name]=(totals[x.name] or 0)+x.amount end
+        end
+        for k,a in pairs(totals) do
+            if a>((c.fluids or {})[k] or 0) then return "tank contains "..a.." mB "..k end
+        end
+    end
+end
+function extras.workerIdle(n)
+    local t=ts[n]
+    return t and t[1] and t[3] and not rr[n] and os.epoch("utc")-t[2]<5000
+end
+-- A slow peripheral must not hold the scheduler while other machines run.
+P.checks={}
+function P.review()
+    if P.blocked() then return end
+    local now=os.epoch("utc")
+    if now<(P.nextCheck or 0) then return end
+    P.nextCheck=now+math.min(1000,math.max(500,P.interval()))
+    if fs.exists("grid-active.json") and not extras.gridInFlight and #extras.gridQ==0 and not P.boxOwner then
+        local active=false
+        for n in pairs(lk) do if extras.vanilla(n) then active=true end end
+        if not active then extras.recoverGrid() end
+    end
+    if not next(qt) then return end
+    local clear={}
+    for n,why in pairs(qt) do
+        local probe=P.checks[n]
+        if not probe then
+            probe={why=why,at=now}
+            P.checks[n]=probe
+            extras.backgroundTask(function()
+                local ok,reason=pcall(P.checkEndpoint,n,why)
+                if not ok then reason="cannot verify peripheral" end
+                probe.reason=reason;probe.done=true
+                if reason and P.checks[n]==probe then P.reasons[n]=reason end
+            end)
+        end
+        if probe.done then
+            P.checks[n]=nil
+            if qt[n]~=probe.why or probe.reason or P.busy(n) or held(n) or now-probe.at>3000 then
+                P.cleanSince[n]=nil;P.reasons[n]=probe.reason
+            elseif P.cleanSince[n] and probe.at-P.cleanSince[n]>=500 then
+                clear[n]=why
+            else
+                P.cleanSince[n]=probe.at
+                P.reasons[n]="verifying clean state"
+            end
+        end
+    end
+    if not next(clear) then return end
+    local changed,copy=false,{}
+    for n,why in pairs(qt) do
+        if clear[n]==why and not P.busy(n) and not held(n) and peripheral.isPresent(n) then changed=true
+        else copy[n]=why end
+    end
+    if not changed then return end
+    local ok,err=pcall(wr,"quarantine.json",copy)
+    if not ok then lg("Cannot save quarantine changes: "..tostring(err));return end
+    for n,why in pairs(clear) do if not copy[n] and qt[n]==why then
+        qt[n]=nil;P.cleanSince[n]=nil;P.conditions[n]=nil;P.reasons[n]=nil
+        invalidate(n);P.changed=true;lg("Quarantine cleared after verification: "..n)
+    end end
+    P.idle={};extras.refresh=true
+end
 -- Startup evacuation is performed by the controller so it can honor storage
 -- filters and avoid every inventory with outstanding reservations or writers.
 extras.startup={}
 function extras.startupRequest(n,v,b)
-if not v[5] or v[3] or type(v[7])~="table" or not pos(v[8]) or se[n]~=v[4] then return end
+if P.scanLocks[n] or not v[5] or v[3] or type(v[7])~="table" or not pos(v[8]) or se[n]~=v[4] then return end
 local previous=extras.startup[n]
 if previous and previous.session==v[4] then
 if previous.attempt>v[8] then return end
@@ -3935,10 +4443,10 @@ end
 extras.startup[n]={session=v[4],attempt=v[8],channel=b,rows=rows}
 end
 function extras.startupTick()
-if op or pl or next(ds) then return end
+if P.boxOwner or op or pl or P.blocked() then return end
 for n,s in pairs(extras.startup) do
 if se[n]~=s.session then extras.startup[n]=nil
-elseif not s.reply and not lk[n] and not rr[n] and ts[n] and not ts[n][1] then
+elseif not s.reply and not P.scanLocks[n] and not lk[n] and not rr[n] and ts[n] and not ts[n][1] then
 local ok,e=pcall(function()
 local available={}
 for _,dest in ipairs(it) do if dest~=n and not lk[dest] and not held(dest) and not isBox(dest) then available[#available+1]=dest end end
@@ -4017,7 +4525,7 @@ end
 for _,g in ipairs({"itemContainers","fluidContainers"}) do
 for k,v in pairs(h[g] or {}) do
 local n=type(k)=="string" and k or type(v)=="string" and v
-if n and (lk[n] or isBox(n)) and (v==true or type(v)=="table" and v.enabled~=false or type(v)=="string") then return false,{"reserved",n} end
+if n and (lk[n] or P.scanLocks[n] or isBox(n)) and (v==true or type(v)=="table" and v.enabled~=false or type(v)=="string") then return false,{"reserved",n} end
 end
 end
 for _,group in pairs(h.machines or {}) do for _,row in ipairs(group) do
@@ -4025,7 +4533,7 @@ for _,n in ipairs(row) do if n and (extras.vanilla(n) or n==h.buffer or n==h.com
 end end
 for _,g in ipairs({"cap","keep"}) do
 local a,b=cf[g] or {},h[g] or {};local z={};for k in pairs(a) do z[k]=true end;for k in pairs(b) do z[k]=true end
-for n in pairs(z) do if not eq(a[n],b[n]) and (lk[n] or g=="cap" and held(n) and (not b[n] or a[n] and b[n]<a[n])) then return false,{"reserved",n} end end
+for n in pairs(z) do if not eq(a[n],b[n]) and (lk[n] or P.scanLocks[n] or g=="cap" and held(n) and (not b[n] or a[n] and b[n]<a[n])) then return false,{"reserved",n} end end
 end
 local waiting={}
 for _,o in pairs(qs) do for _,j in ipairs(o[2]) do
@@ -4035,7 +4543,7 @@ for _,config in ipairs({cf,h}) do
 for k,g in pairs(config.machines or {}) do
 if not eq((cf.machines or {})[k],(h.machines or {})[k]) then
 for _,v in ipairs(g) do for _,n in ipairs(v) do
-if n and (lk[n] or held(n)) then return false,{"reserved",n} end
+if n and (lk[n] or P.scanLocks[n] or held(n)) then return false,{"reserved",n} end
 end end
 end
 end
@@ -4055,9 +4563,10 @@ end
 
 local function withdraw(k,count,dest,target,listed,only)
 if type(k)~="string" or k=="" or fl(k) or k:sub(1,6)=="fluid:" or not pos(count) or count>2147483647 or type(dest)~="string" or dest=="" then return false,{"invalid"} end
-if next(ds) then return false,{"recovery"} end
+if P.blocked() then return false,{"recovery"} end
 if op then return false,{"training"} end
 rg();rf()
+if P.status(dest) and P.delivering~=dest then return false,P.status(dest) end
 if extras.reserved(dest) or ts[dest] then return false,{"tbox_reserved",dest} end
 if not peripheral.hasType(dest,"inventory") then return false,{"tbox_missing",dest} end
 if st[dest] or qt[dest] or lk[dest] or held(dest) or dest==tn or extras.importEndpoint(dest) then return false,{"tbox_reserved",dest} end
@@ -4095,12 +4604,12 @@ end
 end
 if #slots==0 then return true,{requested=count,moved=0,reason="tbox_full"} end
 for _,n in ipairs(si) do if data[n] and n~=dest then
-if not data[n].list then busy=true end
+if not data[n].list then busy=busy or {"offline",n} end
 for i,v in pairs(data[n].list or {}) do if v.name==k then
 local a=avail(k,n,i,v.count,ih)
 if only then a=math.min(a,only[n] and only[n][i] or 0) end
 local key=ky(n,i,k);local held=extras.writers[key]
-if a>0 and (held and held.dir~="out" or extras.waiters[key]) then busy=true
+if a>0 and (held and held.dir~="out" or extras.waiters[key]) then busy=held and {"busy",n,"receiving stock"} or {"reserved",n}
 elseif a>0 then
 local src={name=n,slot=i,left=a,nbt=v.nbt}
 sources[#sources+1]=src
@@ -4140,7 +4649,7 @@ local space=0
 if target and db[k] then
 for _,d in ipairs(open) do space=space+math.max(0,math.min(d.limit,stack)-d.count) end
 end
-if #sources==0 then if busy then return false,{"busy"} end;return true,{requested=count,moved=0,reason="not_in_stock",craftShortage=math.min(count,space)},data end
+if #sources==0 then if busy then return false,busy end;return true,{requested=count,moved=0,reason="not_in_stock",craftShortage=math.min(count,space)},data end
 local available=0;for _,src in ipairs(sources) do available=available+src.left end
 local ranks={};for i,n in ipairs(si) do ranks[n]=i end
 table.sort(sources,function(a,b)if a.name==b.name then return a.slot<b.slot end;return ranks[a.name]<ranks[b.name] end)
@@ -4181,10 +4690,11 @@ return cf.commandFluidBox or (cf.commandBox and peripheral.hasType(cf.commandBox
 end
 function extras.withdrawFluid(k,count,dest,only)
 if not fl(k) or not pos(count) or count>2147483647 then return false,{"invalid"} end
-if next(ds) then return false,{"recovery"} end
+if P.blocked() then return false,{"recovery"} end
 if op then return false,{"training"} end
 rg();rf()
 if not dest or not peripheral.hasType(dest,"fluid_storage") then return false,{"tbox_missing","Use peripheral set fluidTBOX <tank>"} end
+if P.status(dest) and P.delivering~=dest then return false,P.status(dest) end
 if dest~=extras.fluidDestination() or st[dest] or qt[dest] or lk[dest] or held(dest) or dest==tn or ts[dest] or extras.reserved(dest) or extras.ioEndpoint(dest) then return false,{"tbox_reserved",dest} end
 local q=reads();q.tank(dest);local ih=inflight();local name=k:sub(2)
 for _,n in ipairs(sf) do if n~=dest and (not only or only[n]) and not lk[n] and allow(n,k,false) then q.tank(n) end end
@@ -4198,12 +4708,12 @@ local jobs,busy={},false
 for _,n in ipairs(sf) do
 local row=data[n]
 if n~=dest and row then
-if not row.fluids then busy=true else
+if not row.fluids then busy=busy or "offline" else
 local key=ky(n,0,k);local writer=extras.writers[key]
 local a=math.min(left,avail(k,n,0,row.fluids[name] or 0,ih))
 if only then a=math.min(a,only[n] and only[n][0] or 0) end
 if a>0 then
-if extras.waiters[key] or writer and writer.dir~="out" then busy=true
+if extras.waiters[key] or writer and writer.dir~="out" then busy=writer and "busy" or "reserved"
 else jobs[#jobs+1]={n,0,dest,0,a,k};left=left-a end
 end
 end
@@ -4212,11 +4722,11 @@ if left==0 then break end
 end
 local result=mv(jobs,"bus");local moved=0;local errors=0
 for i=1,#jobs do if result[i] then moved=moved+result[i] else errors=errors+1 end end
-return true,{requested=count,moved=moved,unit="mB",reason=moved<count and (errors>0 and "transfer_error" or busy and "busy" or "partial_or_no_space") or nil,errors=errors}
+return true,{requested=count,moved=moved,unit="mB",reason=moved<count and (errors>0 and "transfer_error" or busy or "partial_or_no_space") or nil,errors=errors}
 end
 function extras.deliver(o)
 local v=o[17];local only={}
-for _,l in ipairs(o[1]) do if l[5]>0 and l[1]==v[2] then
+for _,l in pairs(o[1]) do if l[5]>0 and l[1]==v[2] then
 for _,p in ipairs(l[4]) do
 local slots=only[p[1]] or {};only[p[1]]=slots;slots[p[2]]=(slots[p[2]] or 0)+p[3]
 end
@@ -4243,7 +4753,7 @@ local function snapshot()
 return true,{revision=extras.io.stockRevision,rules=extras.io.stock}
 end
 if id==nil then return snapshot() end
-if pl then return false,{"busy"} end
+if op then return false,{"training"} end
 local function valid(k,r)
 return type(k)=="string" and #k<=257 and k:match("^~?[%w_.%-]+:[%w_./%-]+$")
 and type(r)=="table" and pos(r.amount) and r.amount<=2147483647
@@ -4294,7 +4804,7 @@ end
 -- Reuse the normal terminal storage scan when possible. With no terminal
 -- connected this reader runs independently of the machine scheduler.
 function extras.stockProbe()
-if not next(extras.io.stock) or op or next(ds) or #bk.missing>0 then
+if not next(extras.io.stock) or op or P.blocked() or #bk.missing>0 then
 extras.stockSample=nil;extras.stockTimers={};return
 end
 if os.clock()<(extras.stockNext or 0) then return end
@@ -4312,7 +4822,7 @@ if item and watchItems or not item and watchFluids then q.add(n,item and "list" 
 end
 end
 local d=q.run(true)
-if op or next(ds) or revision~=extras.io.stockRevision or policy~=pol then return end
+if op or P.blocked() or revision~=extras.io.stockRevision or policy~=pol then return end
 local items,fluids={},{}
 if watchItems then for n in pairs(policy.itemContainers) do
 if not d[n].list then extras.stockSampled({},{},false);return end
@@ -4338,9 +4848,9 @@ else os.pullEvent("autocraft_stock") end
 end
 end
 function extras.stockTick()
-if op or next(ds) or #bk.missing>0 then extras.stockTimers={};extras.stockSample=nil;return end
+if op or P.blocked() or #bk.missing>0 then extras.stockTimers={};extras.stockSample=nil;return end
 local snapshot=extras.stockSample
-if not snapshot or pl or #cq>0 then return end
+if not snapshot or pl or P.boxOwner or #cq>0 then return end
 local now=os.clock()
 if now-snapshot.time>5 then extras.stockTimers={};extras.stockSample=nil;return end
 if snapshot.checkAt and now<snapshot.checkAt then return end
@@ -4384,11 +4894,11 @@ local nt=os.epoch("utc")
 local id="stock:"..os.getComputerID()..":"..nt..":"..sn
 while qs[id] or ht[id] do sn=sn+1;id="stock:"..os.getComputerID()..":"..nt..":"..sn end
 o[5],o[6],o[17]=0,nt,{id,key,amount,0,nil,nt,nil,r.amount,nil,true}
-qs[id]=o;extras.stockTimers[key]=nil
+qs[id]=o;P.changed=true;extras.stockTimers[key]=nil
 os.queueEvent("schedule")
 end
 function extras.ioValid(n,kind)
-return type(n)=="string" and not extras.special(n) and n:find(":",1,true) and peripheral.hasType(n,kind=="fluid" and "fluid_storage" or "inventory") and n~=tn and not st[n] and not qt[n] and not lk[n] and not ts[n] and not held(n)
+return type(n)=="string" and not extras.special(n) and n:find(":",1,true) and peripheral.hasType(n,kind=="fluid" and "fluid_storage" or "inventory") and n~=tn and not st[n] and not qt[n] and not P.scanLocks[n] and not lk[n] and not ts[n] and not held(n)
 end
 function extras.exportRule(v)
 if type(v)=="table" then return v.target,v.craft==true end
@@ -4406,10 +4916,12 @@ end end;return true,result
 end
 if type(x)~="string" or type(y)~="number" or y<0 or y>2147483647 or y%1~=0 or z~=nil and type(z)~="boolean" then return false,{"invalid"} end
 if y>0 then
+if P.status(x) then return false,P.status(x) end
 if not extras.ioValid(x,fl(id) and "fluid" or "item") then return false,{"invalid","Select an external inventory or tank"} end
 if extras.importEndpoint(x) then return false,{"invalid","Disable INP first"} end
 end
-if op or pl or y>0 and not extras.exportEndpoint(x) and extras.needed(x) then return false,{"busy"} end
+if op then return false,{"training"} end
+if y>0 and not extras.exportEndpoint(x) and extras.needed(x) then return false,{"reserved",x} end
 local data=extras.ioCopy();local r=data.exports[x] or {};local _,oldCraft=extras.exportRule(r[id]);local craft=z==true or z==nil and oldCraft
 delay=delay or type(r[id])=="table" and r[id].delay
 r[id]=y>0 and ((craft or delay) and {target=y,craft=craft,delay=delay} or y) or nil;data.exports[x]=next(r) and r or nil
@@ -4429,11 +4941,12 @@ if x==nil then return true,extras.importPolicy(id,"item") or default() end -- le
 if x=="media" then return true,snapshot() end
 if type(x)~="table" or not next(x) then return false,{"invalid"} end
 local legacy=x.enabled~=nil;local changes=legacy and {item=x} or x
-if op or pl then return false,{"busy"} end
+if op then return false,{"training"} end
 local data=extras.ioCopy();local policies=snapshot()
 for kind,p in pairs(changes) do
 if (kind~="item" and kind~="fluid") or type(p)~="table" or type(p.enabled)~="boolean" or (p.mode~="whitelist" and p.mode~="blacklist") or type(p.partition)~="table" then return false,{"invalid"} end
 if p.enabled then
+if P.status(id) then return false,P.status(id) end
 if not extras.ioValid(id,kind) or extras.exportEndpoint(id) then return false,{"invalid","Select an external inventory or tank without export rules"} end
 if id==cf.commandBox then return false,{"invalid","TBOX cannot be an importer"} end
 if not extras.importEndpoint(id) and extras.needed(id) then return false,{"reserved",id} end
@@ -4605,7 +5118,7 @@ submit(0,{k,amount,id,nil,nil,amount,dest})
 extras.exportRequests[k]={id=id,at=os.clock()}
 end
 function extras.ioTick()
-if op or pl or next(ds) or os.clock()<(extras.ioNext or 0) then return end
+if op or pl or P.boxOwner or P.blocked() or os.clock()<(extras.ioNext or 0) then return end
 local now=os.clock();extras.ioNext=now+.5;extras.ioDue=extras.ioDue or {}
 for k,last in pairs(extras.exportRequests) do
 local rec=ht[last.id]
@@ -4725,6 +5238,12 @@ for _,n in ipairs(peripheral.getNames()) do
 local k=selector and not name:match("_%d+$") and n:gsub("_%d+$","") or n
 if k==name or not name:find(":",1,true) and k:match("[^:]+$")==name then found[k]=true end
 end
+if not next(found) then
+    for n in pairs(qt) do
+        local k=selector and not name:match("_%d+$") and n:gsub("_%d+$","") or n
+        if k==name or not name:find(":",1,true) and k:match("[^:]+$")==name then found[k]=true end
+    end
+end
 local names={};for k in pairs(found) do names[#names+1]=k end;table.sort(names)
 if #names==1 then return names[1] end
 if #names>1 then return nil,"Ambiguous peripheral '"..name.."'; use one of: "..table.concat(names,", ") end
@@ -4783,10 +5302,19 @@ return true,{role=role,name=tostring(n),automatic=true}
 end
 local key=({TBOX="commandBox",fluidTBOX="commandFluidBox",buffer="buffer"})[role]
 if not key or type(n)~="string" then return false,{"invalid","Unknown peripheral role"} end
+if qt[n] then return false,P.status(n) end
 if (cf[key] or "")==n then return true,{role=role,name=n} end
-if op or pl then return false,{"busy"} end
-if (key=="commandBox" or key=="commandFluidBox") and next(qs) then return false,{"busy","Wait for active orders before changing TBOX"} end
-if key=="commandBox" or key=="commandFluidBox" then for _,order in ipairs(cq) do if order.delivery then return false,{"busy","Pending TBOX delivery"} end end end
+if op then return false,{"training"} end
+local issue=P.busy(cf[key]) or P.status(n)
+if issue then return false,issue end
+if key=="commandBox" or key=="commandFluidBox" then
+    local old=cf[key]
+    if old then
+        for _,order in pairs(qs) do if order[17].delivery==old then return false,{"reserved",old,"pending delivery"} end end
+        for _,order in ipairs(cq) do if order.delivery==old then return false,{"reserved",old,"queued delivery"} end end
+        for _,ticket in pairs(P.scans) do if ticket.source==old and ticket.state~="confirm" then return false,{"reserved",old,"sample return"} end end
+    end
+elseif fs.exists("grid-active.json") then return false,{"recovering",cf.buffer,"Waiting for the original buffer"} end
 if n=="" and key=="commandBox" then
 local h=textutils.unserialiseJSON(textutils.serialiseJSON(cf),{parse_empty_array=false});h.commandBox=nil
 local ok,e=nc(h);if not ok then return false,e end
@@ -4819,6 +5347,7 @@ local name=a[i]
 if name==false then ports[i]=false
 else
 local n,why=extras.shellPeripheral(name);if not n then return false,{"invalid",why} end
+if P.status(n) then return false,P.status(n) end
 if not peripheral.hasType(n,i<=2 and "inventory" or "fluid_storage") then return false,{"invalid","Wrong endpoint type: "..n} end
 if n==tn or st[n] or isBox(n) or qt[n] or ts[n] or extras.ioEndpoint(n) then return false,{"invalid","Reserved endpoint: "..n} end
 ports[i]=n;any=true
@@ -4834,7 +5363,7 @@ return extras.setPeripheral(a[2],n)
 end
 if kind=="submit" or kind=="request" then
 if not int(a[2],1) or a[3]~=nil and type(a[3])~=(kind=="request" and "table" or "boolean") then return invalid() end
-if op or pl then return false,{"busy"} end
+if op then return false,{"training"} end
 local k,why=extras.shellKey(a[1]);if not k then return false,{"invalid",why} end
 local function destination(key) return fl(key) and extras.fluidDestination() or not fl(key) and cf.commandBox or nil end
 if kind=="request" then
@@ -4847,7 +5376,7 @@ if amounts[fluid] then return false,{"invalid","Duplicate requested resource: ".
 amounts[fluid]=amount;keys[#keys+1]=fluid
 end
 if #keys>65 then return invalid() end
-if op or pl then return false,{"busy"} end
+for _,key in ipairs(keys) do if P.status(destination(key)) then return false,P.status(destination(key)) end end
 for _,key in ipairs(keys) do if not destination(key) or not peripheral.hasType(destination(key),fl(key) and "fluid_storage" or "inventory") then return false,{"tbox_missing",fl(key) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end end
 local rows={};pl=true
 local ok,e=pcall(function()
@@ -4861,6 +5390,7 @@ if not ok then return true,{deliveries=rows,error=tostring(e),partial=true} end
 return true,{deliveries=rows,requested=rows[1].requested,moved=rows[1].moved,reason=rows[1].reason}
 end
 local dest=destination(k)
+if a[3] and qt[dest] then return false,P.status(dest) end
 if a[3] and (not dest or not peripheral.hasType(dest,fl(k) and "fluid_storage" or "inventory")) then return false,{"tbox_missing",fl(k) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end
 -- New shell clients bind submission to the reviewed plan and provide a
 -- stable ID so a lost acknowledgement can be checked without resubmitting.
@@ -4876,7 +5406,7 @@ for _,r in ipairs(extras.rules(data)) do if r.kind==kind then result[#result+1]=
 if not extras.io.ruleIds then local ok,e=extras.ioSave(data);if not ok then return false,e end end
 return true,{rules=result}
 end
-if op or pl then return false,{"busy"} end
+if op then return false,{"training"} end
 if action=="reset" or action=="delete" then
 if action=="delete" and not int(a[2],1) then return invalid() end
 local count=0
@@ -4941,7 +5471,7 @@ if a=="command" then return extras.command(id,x,b,v[2]) end
 if type(a)=="string" and a:match("^scan%.") then return extras.scanAPI(a,id,x,y,b,v[2]) end
 if a=="tasks.get" then
 if type(id)=="string" then local t=one(id);return t~=nil,t or {"unknown"} end
-local h={tasks={},stockRevision=extras.io.stockRevision,stockNotice=extras.stockNotice,active=0,queued=#cq,maxQueues=cf.maxQueues or 4,maxPending=cf.maxPending or 128,recovery=not not next(ds),training=op,now=nt,recipeStorage={locked=bk.full or #bk.missing>0,full=bk.full,missing=#bk.missing}}
+local h={tasks={},stockRevision=extras.io.stockRevision,stockNotice=extras.stockNotice,active=0,queued=#cq,maxQueues=cf.maxQueues or 4,maxPending=cf.maxPending or 128,recovery=P.blocked(),gridRecovery=extras.gridIssue,training=op or next(P.scans)~=nil,now=nt,recipeStorage={locked=bk.full or #bk.missing>0,full=bk.full,missing=#bk.missing}}
 for k,o in pairs(qs) do h.active=h.active+1;h.tasks[#h.tasks+1]=one(k) end
 table.sort(h.tasks,function(a,b) return a.createdAt==b.createdAt and a.id<b.id or a.createdAt<b.createdAt end)
 for _,q in ipairs(cq) do h.tasks[#h.tasks+1]=one(q[1]) end
@@ -4949,10 +5479,9 @@ if id==true then for i=#hq,1,-1 do local t=ht[hq[i]][5];if t then h.tasks[#h.tas
 return true,h
 elseif a=="tasks.plan" or a=="submit.plan" then
 if type(id)~="string" or id=="" or not pos(x) then return false,{"invalid"} end
-if next(ds) then return false,{"recovery"} end
+if P.blocked() then return false,{"recovery"} end
 if op then return false,{"training"} end
-if pl then return false,{"busy"} end
-
+if pl then advisory=true end
 if not advisory then pl=true end
 local ok,result,detail=pcall(function()
 if not advisory then
@@ -4966,6 +5495,7 @@ local k,why=extras.shellKey(id);if not k then return nil,{"invalid",why} end
 id=k
 if y then
 local dest=fl(k) and extras.fluidDestination() or not fl(k) and cf.commandBox or nil
+if qt[dest] then return nil,P.status(dest) end
 if not dest or not peripheral.hasType(dest,fl(k) and "fluid_storage" or "inventory") then return nil,{"tbox_missing",fl(k) and "Use peripheral set fluidTBOX" or "Use peripheral set TBOX"} end
 end
 end
@@ -4985,8 +5515,8 @@ return submit(b,{id,x,y,v[7],v[8],v[9]})
 elseif a=="tasks.cancel" then
 if type(id)~="string" then return false,{"invalid"} end
 local o=qs[id]
-if o then o[14]=o[14] or {"cancelled"};if not o[17][10] then reply(o[5],id,4,o[14]) end;return true,one(id) end
-for i,q in ipairs(cq) do if q[1]==id then table.remove(cq,i);reject(q,{"cancelled"});return true,one(id) or task(q,nil,0,{"cancelled"},nt) end end
+if o then o[14]=o[14] or {"cancelled"};P.saveWork();if not o[17][10] then reply(o[5],id,4,o[14]) end;return true,one(id) end
+for i,q in ipairs(cq) do if q[1]==id then table.remove(cq,i);reject(q,{"cancelled"});P.saveWork();return true,one(id) or task(q,nil,0,{"cancelled"},nt) end end
 local t=one(id);return t~=nil,t or {"unknown"}
 end
 if a=="automation.stock" then return extras.stockAPI(id,x,y) end
@@ -5016,14 +5546,12 @@ if a=="storage.withdraw" then
 if not cf.commandBox then return false,{"tbox_missing"} end
 if y~=nil and y~=cf.commandBox then return false,{"tbox_reserved","TBOX changed; refresh terminal"} end
 y=cf.commandBox
-if pl then return false,{"busy"} end
-
-
+if P.status(y) then return false,P.status(y) end
 pl=true;local ok,success,result=pcall(withdraw,id,x,y);pl=false
 if not ok then error(success,0) end
 return success,result
 elseif a=="storage.get" then
-if next(ds) then return false,{"recovery"} end
+if P.blocked() then return false,{"recovery"} end
 if op then return false,{"training"} end
 local observed=ioState.revision
 if not advisory then rg() end
@@ -5068,7 +5596,7 @@ elseif a=="recipes.storage" then
 if id==true and not op and not pl and not ch then local d,c=bk.refresh(true);if d and c then vd(d);db=d end;os.queueEvent("recipe_storage") end
 return true,bk.info()
 elseif a=="network.peripherals" then
-extras.observe();local h={};for _,n in ipairs(peripheral.getNames()) do h[#h+1]={id=n,name=nm[n] or n,added=extras.seen[n] or 0,types={peripheral.getType(n)},fixedRole=extras.role(n),storage=not not st[n],itemSupport=peripheral.hasType(n,"inventory"),fluidSupport=peripheral.hasType(n,"fluid_storage"),excluded=isBox(n),importing=extras.importEndpoint(n),exporting=extras.exportEndpoint(n),quarantined=not not qt[n],busy=not not lk[n],reserved=held(n),draining=not not pin[n]} end
+extras.observe();local h={};for _,n in ipairs(peripheral.getNames()) do h[#h+1]={id=n,name=nm[n] or n,added=extras.seen[n] or 0,types={peripheral.getType(n)},fixedRole=extras.role(n),storage=not not st[n],itemSupport=peripheral.hasType(n,"inventory"),fluidSupport=peripheral.hasType(n,"fluid_storage"),excluded=isBox(n),importing=extras.importEndpoint(n),exporting=extras.exportEndpoint(n),quarantined=not not qt[n],quarantineReason=P.reasons[n] or qt[n],busy=not not P.busy(n),reserved=held(n),draining=not not pin[n]} end
 table.sort(h,function(a,b)return a.added==b.added and a.id<b.id or a.added>b.added end);return true,h
 end
 if type(a)~="string" then return false,{"invalid"} end
@@ -5090,7 +5618,7 @@ return t
 end
 if a=="network.config" then return true,cfg() end
 if a=="network.set" and id=="maxQueues" then
-if op or pl then return false,{"busy"} end
+if op then return false,{"training"} end
 if not pos(x) or x>2147483647 then return false,{"invalid"} end
 local old=cf.maxQueues;cf.maxQueues=x
 local ok,e=pcall(wr,"network.json",cf)
@@ -5116,7 +5644,8 @@ local current=snapshot()
 if not next(current) then return false,{"unknown","Not an enabled storage peripheral"} end
 if x==nil then return true,current end
 if type(x)~="table" or not next(x) then return false,{"invalid"} end
-if op or pl or lk[id] then return false,{"busy"} end
+if op then return false,{"training"} end
+if P.busy(id) then return false,P.busy(id) end
 for kind,p in pairs(x) do
 local k=sections[kind]
 if not k or not current[kind] or type(p)~="table" or type(p.partition)~="table" or (p.mode~="both" and p.mode~="input" and p.mode~="export") then return false,{"invalid"} end
@@ -5149,7 +5678,8 @@ if extras.special(id) then return false,{"reserved",id} end
 if type(id)~="string" or not id:find(":",1,true) or not peripheral.isPresent(id) or id==tn then return false,{"invalid"} end
 if x~="storage" and x~="machine" and x~="tbox" then return false,{"invalid"} end
 if extras.ioEndpoint(id) then return false,{"invalid","Disable automation rules first"} end
-if op or pl or lk[id] or held(id) and x~="storage" or ts[id] then return false,{"reserved",id} end
+if P.busy(id) then return false,P.busy(id) end
+if op or pl or held(id) and x~="storage" or ts[id] then return false,{"reserved",id} end
 if x=="tbox" and not peripheral.hasType(id,"inventory") then return false,{"invalid","TBOX needs inventory support"} end
 if (x=="storage" or x=="machine") and not peripheral.hasType(id,"inventory") and not peripheral.hasType(id,"fluid_storage") then return false,{"invalid","No inventory or fluid support"} end
 local h=cfg()
@@ -5177,12 +5707,18 @@ if f=="list" then
 local h={}
 if d=="recipes" then for k,g in pairs(db) do for i,r in ipairs(g) do local v=rec(k,r);v.priority=i;h[#h+1]=v end end;extras.orders(h)
 elseif d=="network" then for k,z in pairs(cfg()) do if sec[k] then for n,v in pairs(z) do h[#h+1]=ent(k,n,v) end else h[#h+1]=ent(k,nil,z) end end
-else for k,z in pairs(qt) do h[#h+1]={id=k,name=k,reason=z,online=peripheral.isPresent(k)} end end
+else for k,z in pairs(qt) do h[#h+1]={id=k,name=k,reason=z,condition=P.reasons[k],online=peripheral.isPresent(k)} end end
 table.sort(h,function(a,b) if a.name~=b.name then return a.name<b.name end;return a.id<b.id end);return true,h
 end
 if f~="get" and f~="add" and f~="set" and f~="delete" and not (d=="recipes" and (f=="machines" or f=="move")) then return false,{"command"} end
-if f~="get" and (op or pl or d~="network" and (next(qs) or #cq>0 or next(lk))) then return false,{"busy"} end
-if f~="get" and next(ds) and d~="network" and not (d=="quarantine" and f=="delete") then return false,{"recovery"} end
+if f~="get" and op then return false,{"training","Local scanner active"} end
+if f~="get" and d=="quarantine" then
+    if type(id)~="string" then return false,{"invalid"} end
+    local conflict=P.busy(id)
+    if conflict then return false,conflict end
+    if held(id) then return false,{"reserved",id} end
+end
+if f~="get" and P.blocked() and d~="network" and not (d=="quarantine" and f=="delete") then return false,{"recovery"} end
 if d=="recipes" then
 if f~="get" and #bk.missing>0 then return false,{"recipe_missing",bk.missing} end
 local k,i,r
@@ -5190,6 +5726,11 @@ if f~="add" then for n,g in pairs(db) do for j,z in ipairs(g) do if z[11]==id th
 if not r then return false,{"unknown"} end
 end
 if f=="get" then local t=rec(k,r);t.recipe=r;return true,t end
+if r and f~="move" then
+    for _,o in pairs(qs) do for _,j in ipairs(o[2]) do
+        if j[5]~=2 and j[1][11]==r[11] then return false,{"reserved","Recipe in use by "..o[17][1]} end
+    end end
+end
 if f=="move" then
 if x~=-1 and x~=1 then return false,{"invalid"} end
 local h=cp(db);local j=i+x;if j>=1 and j<=#h[k] then h[k][i],h[k][j]=h[k][j],h[k][i];saveDB(h);db=h end
@@ -5229,12 +5770,13 @@ return true,f=="delete" and {id=id} or ent(k,n,g[key])
 else
 if type(id)~="string" or id=="" then return false,{"invalid"} end
 local old=qt[id]
-if f=="get" then if old==nil then return false,{"unknown"} end;return true,{id=id,name=id,reason=old,online=peripheral.isPresent(id)} end
+if f=="get" then if old==nil then return false,{"unknown"} end;return true,{id=id,name=id,reason=old,condition=P.reasons[id],online=peripheral.isPresent(id)} end
 if f=="delete" and old==nil then return false,{"unknown"} end
 if f=="add" and old~=nil then return false,{"exists"} end
 if f~="delete" and (type(x)~="string" or x=="" or x=="turtle") then return false,{"invalid"} end
 local h=cp(qt);if f=="delete" then h[id]=nil else h[id]=x end
-wr("quarantine.json",h);qt=h;return true,{id=id,reason=h[id]}
+wr("quarantine.json",h);qt[id]=h[id];P.cleanSince[id]=nil;P.reasons[id]=nil;P.checks[id]=nil;P.conditions[id]=h[id] and {manual=true} or nil
+P.changed=true;P.nextCheck=0;P.idle={};invalidate(id);P.saveWork();return true,{id=id,reason=h[id]}
 end
 end
 extras.replies={};extras.replyKeys={}
@@ -5273,7 +5815,7 @@ local function req(c,b,v)
 if type(v)=="table" then
 if c==1818 and v[1]=="ui" and type(v[2])=="string" then
 m.transmit(b,1818,extras.uiRequest(b,v))
-elseif c==1778 and not op and not pl and not next(ds) then
+elseif c==1778 and not op and not pl and not P.blocked() then
 local ok,er=pcall(function()
 assert(type(v.itemContainers)=="table" or type(v.fluidContainers)=="table","Missing storage configuration")
 for _,name in ipairs({"itemContainers","fluidContainers"}) do
@@ -5294,9 +5836,9 @@ elseif c==1818 and v[1]=="cancel" and type(v[2])=="string" then
 local id=v[2];local o=qs[id]
 if o then
 if o[5]~=b then reply(b,id,0,{"unknown"});return end
-o[14]=o[14] or {"cancelled"};reply(b,id,4,o[14]);return
+o[14]=o[14] or {"cancelled"};P.saveWork();reply(b,id,4,o[14]);return
 end
-for i,x in ipairs(cq) do if x[1]==id and x[4]==b then table.remove(cq,i);reject(x,{"cancelled"});return end end
+for i,x in ipairs(cq) do if x[1]==id and x[4]==b then table.remove(cq,i);reject(x,{"cancelled"});P.saveWork();return end end
 local h=ht[id];if h and h[1]==b then reply(b,id,h[2],h[4]) else reply(b,id,0,{"unknown"}) end
 elseif c==1818 and type(v[1])=="string" and type(v[2])=="number" then
 submit(b,{v[1],v[2],v[3],v[4]})
@@ -5305,6 +5847,7 @@ if v[1]==0 and type(v[2])=="string" and type(v[3])=="boolean" and type(v[4])=="n
 restart(v[2],v,b);extras.startupRequest(v[2],v,b);if se[v[2]]==v[4] and not rr[v[2]] and v[6] then m.transmit(b,1820,{0,v[2],v[4]}) end
 elseif v[1]==1 and type(v[4])=="boolean" and type(v[6])=="number" and se[v[2]]==v[6] then local j=tx[v[3]];if j and j[16]==v[2] and j[10]==nil then
 j[10]=v[4] and 1 or 0;j[18]=v[5]
+if v[4] and j[14]=="b" then j.confirmed=true;P.saveWork() end
 if cf.profileTransfers then lg("PROFILE worker acknowledgement "..v[3].." "..(os.epoch("utc")-(j[19] or os.epoch("utc"))).."ms") end
 if not v[4] and type(v[7])=="table" then j.workerReceipts=v[7] end
 extras.release(j)
@@ -5353,7 +5896,12 @@ local list=extras.displayJob.clients
 if #list<128 then list[#list+1]={b,v[2]} end
 return
 end
-if (extras.queryCount or 0)>=4 then pcall(m.transmit,b,1818,{v[2],"ui",false,{"busy"}});return end
+if (extras.queryCount or 0)>=4 then
+    extras.queryWait=extras.queryWait or {}
+    if #extras.queryWait>=512 then pcall(m.transmit,b,1818,{v[2],"ui",false,{"queue_full"}})
+    else table.insert(extras.queryWait,{b,v}) end
+    return
+end
 local batch={clients={{b,v[2]}},revision=ioState.revision}
 if kind=="storage.get" then extras.displayJob=batch end
 extras.queryCount=(extras.queryCount or 0)+1
@@ -5361,7 +5909,7 @@ extras.backgroundTask(function()
 local ok,out=pcall(extras.uiRequest,b,v,true)
 extras.queryCount=extras.queryCount-1
 if extras.displayJob==batch then extras.displayJob=nil end
-if not ok then out={nil,nil,false,{"busy"}} end
+if not ok then out={nil,nil,false,{"planning",tostring(out)}} end
 for _,client in ipairs(batch.clients) do
 pcall(m.transmit,client[1],1818,{client[2],"ui",out[3],out[4]})
 end
@@ -5384,6 +5932,10 @@ extras.refresh=false
 local ok,err=pcall(function()extras.discover();rg();rf();os.queueEvent("recipe_storage") end)
 if not ok then lg(err) end
 end
+if not pl and not op then P.review() end
+while extras.queryWait and #extras.queryWait>0 and (extras.queryCount or 0)<4 do
+    extras.query(table.unpack(table.remove(extras.queryWait,1)))
+end
 local h=nq;nq={}
 if #h>64 then
 for i=65,#h do nq[#nq+1]=h[i];h[i]=nil end
@@ -5400,6 +5952,10 @@ end
 local a=aq;aq={};for _,x in ipairs(a) do local j=tx[x[1]];if j and not j[10] then j[10]=x[2] and 1 or 0;j[18]=x[3] end end
 if not op and os.epoch("utc")>=bt then
 local now=os.epoch("utc");bt=now+3000
+if m.isOpen then
+    local ok,open=pcall(m.isOpen,1818)
+    if not ok or not open then pcall(ioState.connect) end
+end
 for n,seen in pairs(extras.clients or {}) do
 if now-seen>300000 and not ts[n] and not rr[n] then extras.clients[n]=nil;se[n]=nil end
 end
@@ -5416,7 +5972,7 @@ end
 ready()
 extras.startupTick()
 admit()
-if not op then
+if not op and not P.blocked() then
 local calls,errors={},{}
 for id,o in pairs(qs) do
 if exp(o[15]) then o[14]=o[14] or {"cancelled","deadline"} end
@@ -5448,7 +6004,7 @@ end
 local function probe(v)
     local id=P.id(v)
     if scheduled[id] then return end
-    for _,n in ipairs(v) do if n and (lk[n] or qt[n]) then return end end
+    for _,n in ipairs(v) do if n and (lk[n] or P.scanLocks[n] or qt[n]) then return end end
     local owner=P.idle[id] or {}
     P.idle[id]=owner
     if owner.read and owner.read.done and owner.read.finished and os.epoch("utc")-owner.read.finished>P.interval() then owner.read=nil end
@@ -5536,7 +6092,7 @@ if occupied then break end
 end
 if occupied then o[13]=nil end;o[13]=o[13] or nt;if not P.waiting(o) and nt-o[13]>=(cf.idleTimeout or 10)*1000 then
 local j=o[2][o[4][1]];local _,reason=extras.gridCount(j[1])
-error({"machines",o[1][j[2]][1],j[1][1],reason},0)
+error(P.diagnose(j[1],o[1][j[2]][1],reason),0)
 end
 else o[13]=nil end
 if o[3]>0 and not next(o[7]) and #o[4]==0 then error({"cycle","No runnable work"},0) end
@@ -5558,6 +6114,7 @@ for _,fn in ipairs({extras.ioTick,extras.stockTick}) do
 local ok,e=pcall(fn);if not ok then pl=false;lg(e) end
 end
 end
+if P.changed then P.saveWork() end
 extras.cycling=false
 os.cancelTimer(ti);ti=os.startTimer(.05)
 if #nq==0 and #aq==0 then
@@ -5577,24 +6134,48 @@ end
 -- One teaching sample per ticket. Separate machines may wait concurrently.
 -- The shared TBOX, refund paths and recipe commits are serialized. A
 -- selector list describes interchangeable providers for ONE sample.
-P.scans={};P.scanLocks={};P.results={};P.resultOrder={}
+P.results={};P.resultOrder={}
+function P.scanJournal()
+    local ports={}
+    for _,s in pairs(P.scans) do
+        if s.dirty then
+            for n in pairs(s.ports) do ports[n]=s.sampleDevice==n and not s.sampleVanilla and "turtle" or "machine" end
+        end
+    end
+    if next(ports) then wr("active",{version=1,ports=ports})
+    elseif fs.exists("active") then fs.delete("active") end
+    if fs.exists("active.bak") then fs.delete("active.bak") end
+end
 function P.marker(s)
-    if not s then mark();return end
-    if not fs.exists("active") then local f=assert(fs.open("active","w"));f.close() end
-    s.dirty=true
+    if not (s and s.ports) then mark();return end
+    s.dirty=true;P.scanJournal()
 end
 function P.unmark(s)
-    if not s then fs.delete("active");dirty=false;return end
-    s.dirty=false
-    for _,other in pairs(P.scans) do if other.dirty then return end end
-    if not next(ds) and fs.exists("active") then fs.delete("active") end
+    if not (s and s.ports) then fs.delete("active");dirty=false;return end
+    s.dirty=false;P.scanJournal()
+end
+function P.restoreScan()
+    if not ds.recovery then return end
+    local ok,why=pcall(function()
+        local record=rd("active","{}")
+        assert(record.version==1 and type(record.ports)=="table" and next(record.ports),"Unknown legacy active marker")
+        for n,r in pairs(record.ports) do
+            assert(type(n)=="string" and (r=="machine" or r=="turtle"),"Invalid active scan")
+            P.isolate(n,r)
+        end
+        wr("quarantine.json",qt)
+        P.scanJournal()
+        ds.recovery=nil;rc=P.blocked()
+        lg("Interrupted scan stopped. Inspect sample endpoints and TBOX before scanning again.")
+    end)
+    if not ok then lg("Recovery required. Inspect inventories before startup recover. "..tostring(why)) end
 end
 function P.releaseBox(s)
     if s and P.boxOwner==s then P.boxOwner=nil end
 end
 function P.lockBox(s)
     if not s then return end
-    while P.boxOwner and P.boxOwner~=s do sleep(.05) end
+    while pl or P.delivering or P.boxOwner and P.boxOwner~=s do sleep(.05) end
     P.boxOwner=s
 end
 function P.stopScan(s)
@@ -5606,23 +6187,25 @@ function P.stopScan(s)
         P.resultOrder[#P.resultOrder+1]=s.id
         if #P.resultOrder>128 then P.results[table.remove(P.resultOrder,1)]=nil end
     end
-    op=next(P.scans)~=nil
     if not op then rg();rf();os.queueEvent("schedule") end
 end
 function P.learn(s)
     local ok,result=pcall(extras.train,s)
     if s.dirty then
-        for name in pairs(s.ports) do qt[name]=qt[name] or "machine" end
+        for name in pairs(s.ports) do P.isolate(name,ts[name] and "turtle" or "machine") end
         local saved,e=pcall(wr,"quarantine.json",qt)
-        if not saved then lg(e);ds.scan=true;rc=true end
-        P.unmark(s)
+        if not saved then lg(e);ds.scan=true;rc=true else P.unmark(s) end
     end
     P.releaseBox(s)
     if not ok or s.cancel or not next(result) then
         s.state=ok and "cancelled" or "error"
         if not ok then s.message=tostring(result);lg(s.message) end
         P.stopScan(s)
-    else s.result=result;s.state="confirm";s.lease=os.clock()+120 end
+    else
+        -- Confirmation only edits recipes. The physical sample is complete.
+        for n in pairs(s.ports) do if P.scanLocks[n]==s then P.scanLocks[n]=nil end end
+        s.result=result;s.state="confirm";s.lease=os.clock()+120
+    end
 end
 function P.addGroup(n,endpoints)
     cf.machines=cf.machines or {};cf.machines[n]=cf.machines[n] or {}
@@ -5633,7 +6216,7 @@ end
 
 local function scan(md,n,io,ff,stop,remote,device,slots,spareSlots,session)
 local tn,turtle,gr=remote or tn,device or turtle,slots or gr
-assert(turtle and not next(qs) and not next(ds) and not next(extras.writers),"Scanner unavailable during transfers")
+assert(turtle and not P.blocked() and (session or not next(qs) and not next(extras.writers)),"Scanner unavailable during transfers")
 local ii,oo,fi,fo=table.unpack(io)
 local r={ {},0,{}, {},0,1,1 }
 local h,spare={},{}
@@ -5857,7 +6440,7 @@ for _,k in ipairs(keys) do
     local left=ff[k]
     assert(fi and pos(left) and left<=2147483647,"Check fluid input and mB amount")
     for _,src in ipairs(sf) do
-        if allow(src,"~"..k,false) then
+        if allow(src,"~"..k,false) and not held(src) then
             local z=math.min(left,(data[src].fluids or {})[k] or 0)
             if z>0 then h[#h+1]={src,0,fi,0,z,k};left=left-z end
         end
@@ -5968,7 +6551,9 @@ local function route(p)
             for i=1,slots and #slots or d.size do
                 local slot=slots and slots[i] or i
                 local old=d.list[slot]
-                if pass==1 and P.same(x,old) or pass==2 and not old then
+                local key=ky(name,slot,p[1])
+                if not (rs[key] or sp[key] or extras.writers[key] or extras.waiters[key] or extras.depotSlots[key])
+                   and (pass==1 and P.same(x,old) or pass==2 and not old) then
                     local capacity=math.min(p[4],space.limit(name,slot,1))
                     local used=old and old.count or 0
                     local z=math.min(left,capacity-used)
@@ -6005,7 +6590,7 @@ if #state.results>0 and state.used then
         else
             local row={src=fo,name=p[1]:sub(2),left=p[2],targets={}}
             liquids[#liquids+1]=row
-            for _,name in ipairs(ft) do if allow(name,p[1],true) then
+            for _,name in ipairs(ft) do if allow(name,p[1],true) and not held(name) then
                 fluidTargets.tank(name);row.targets[#row.targets+1]=name
             end end
         end
@@ -6067,13 +6652,13 @@ for i,x in ipairs(io) do if x and (n==2 or i>=3) then qt[x]="machine" end end;if
 local a,b=pcall(wr,"quarantine.json",qt);if not a then lg(b);ds.scan=true;rc=true end
 end
 end
-if not next(ds) and fs.exists("active") then fs.delete("active") end;dirty=false
+if not P.blocked() and not next(P.scans) and fs.exists("active") then fs.delete("active") end;dirty=false
 end
 end
 local function context()
 local get={busy=function()return extras.cycling end,st=function()return st end,ft=function()return ft end,rc=function()return rc end,op=function()return op end,pl=function()return pl end,dirty=function()return dirty end,cf=function()return cf end,qt=function()return qt end,db=function()return db end}
 local set={refresh=function(v)extras.refresh=v end,db=function(v)db=v end,op=function(v)op=v end,dirty=function(v)dirty=v end,cf=function(v)cf=v end}
-local ctx=setmetatable({canTrain=function()return not next(qs) and #cq==0 and not next(lk) and not next(extras.writers) end,hasSample=function()return extras.hasSample() end,train=function(mode,sel,io,ff,stop)return extras.train({fromBox=true,mode=mode,sel=sel,io=io,ff=ff,id="local:"..os.epoch("utc"),lease=math.huge},stop) end,nm=nm,isBox=isBox,tm=tm,pj=pj,allow=allow,gr=gr,fl=fl,bk=bk,ds=ds,qs=qs,rg=rg,scan=scan,scend=scend,rid=rid,vd=vd,saveDB=saveDB,rf=rf},{__index=function(_,k)return get[k]() end,__newindex=function(_,k,v)set[k](v) end})
+local ctx=setmetatable({canTrain=function()return not next(P.scans) and not next(qs) and #cq==0 and not next(lk) and not next(extras.writers) end,hasSample=function()return extras.hasSample() end,train=function(mode,sel,io,ff,stop)return extras.train({fromBox=true,mode=mode,sel=sel,io=io,ff=ff,id="local:"..os.epoch("utc"),lease=math.huge},stop) end,nm=nm,isBox=isBox,tm=tm,pj=pj,allow=allow,gr=gr,fl=fl,bk=bk,ds=ds,qs=qs,rg=rg,scan=scan,scend=scend,rid=rid,vd=vd,saveDB=saveDB,rf=rf},{__index=function(_,k)return get[k]() end,__newindex=function(_,k,v)set[k](v) end})
 return ctx
 end
 function extras.center(box)
@@ -6101,7 +6686,7 @@ for _,slot in ipairs(cells) do if not source[slot] then return slot end end
 for _,slot in ipairs(cells) do if source[slot].count==1 then return slot end end
 end
 function extras.sampleDevice()
-if turtle and type(turtle.craft)=="function" then
+if turtle and type(turtle.craft)=="function" and not P.status(tn) then
 local empty=true;for i=1,16 do if turtle.getItemCount(i)>0 then empty=false;break end end
 if empty then return tn,false end
 end
@@ -6110,7 +6695,10 @@ for n,v in pairs(ts) do if extras.turtleReady(n,v) and not extras.special(n) and
 table.sort(names)
 for _,n in ipairs(names) do local ok,items=pcall(pc,n,"list");if ok and type(items)=="table" and not next(items) then return n,false end end
 local count,_,grids=extras.gridCount({{"turtle"},1,{}})
-if count>0 then return grids[1],true end
+if count>0 and not extras.gridInFlight and #extras.gridQ==0 then
+    for _,g in ipairs(grids) do if lk[g] then return end end
+    return grids[1],true,grids
+end
 end
 function extras.device(s,n)
 local device,selected,cache,rev={},1
@@ -6145,7 +6733,7 @@ end
 -- other crafter idle. The output is unknown, so no result is pre-credited.
 function extras.sampleGrid(s,box,grid,stop)
 local relay,buffer=extras.relay,cf.buffer
-local count,reason,grids=extras.gridCount({{"turtle"},1,{}})
+local count,reason,grids=extras.gridCount({{"turtle"},1,{}},s)
 assert(count>0 and grid,reason or "Connect a relay and configure an empty buffer, or connect an idle crafting turtle")
 local cells,spare=extras.center(box)
 local function inspect()
@@ -6171,7 +6759,7 @@ end
 assert(#stage>0,"Place ingredients in the middle 3x3 of the TBOX")
 assert(out,"Free one TBOX slot for the output")
 if stop() then return {} end
-mark()
+P.marker(s)
 local function matches(actual)
 local count=0;for _ in pairs(actual) do count=count+1 end
 if count~=#stage then return false end
@@ -6201,7 +6789,7 @@ if not ok then
     local low=pcall(extras.power,relay,false)
     local checked,clean=pcall(extras.undoGrid,stage,staged,buffer)
     if low and checked and clean then
-        fs.delete("active");dirty=false
+        P.unmark(s)
         if stop() then return {} end
     end
     error(e,0)
@@ -6219,7 +6807,7 @@ assert(result.name==item.name and result.count==item.count and result.nbt==item.
 mv({{buffer,slot,box,out,item.count,item.name,expectNBT=true,nbt=item.nbt,checked=result}})
 local remaining=extras.gridSettle(function()return extras.gridList(buffer) end,function(items)return not next(items) end,stop)
 assert(not next(remaining),"Inspect shared output buffer")
-fs.delete("active");dirty=false
+P.unmark(s)
 if stop() then return {} end
 return {[item.name]={{{"turtle"},item.count,inputs,{},16,result.maxCount or 1,limit}}}
 end
@@ -6258,7 +6846,7 @@ assert(x.name==a[6] and x.nbt==a.nbt and x.count==1,"Unexpected staged item")
 back[#back+1]={n,slot,box,a[2],1,x.name,expectNBT=true,nbt=x.nbt}
 end
 mv(back);assert(not next(inventory()),"Check crafting turtle before recovery")
-fs.delete("active");dirty=false
+P.unmark(s)
 end
 local function craft(count,expected)
 if n==tn then
@@ -6271,7 +6859,7 @@ local device=extras.device(s,n)
 device.select(16)
 return device.craft(count,expected)
 end
-mark()
+P.marker(s)
 local receipt=mv(stage,"scan");local actual=inventory()
 if receipt.error then
     local safe=not receipt.unknown
@@ -6296,7 +6884,7 @@ local detail=assert(n==tn and turtle.getItemDetail(16,true) or pc(n,"getItemDeta
 assert(detail.name==item.name and detail.count==item.count and detail.nbt==item.nbt,"Craft output changed")
 mv({{n,16,box,output,item.count,item.name,expectNBT=true,nbt=item.nbt}})
 assert(not next(inventory()),"Check crafting turtle before recovery")
-fs.delete("active");dirty=false
+P.unmark(s)
 if stop() then return {} end
 return {[item.name]={{{"turtle"},item.count,inputs,{},16,detail.maxCount or 1,limit}}}
 end
@@ -6306,7 +6894,8 @@ if stop() then return {} end
 if s.fromBox then
 local box=assert(cf.commandBox,"Use peripheral set TBOX first")
 if s.mode==3 then
-local device,vanilla=extras.sampleDevice()
+local device,vanilla=s.sampleDevice,s.sampleVanilla
+if not device then device,vanilla=extras.sampleDevice() end
 assert(device,"Connect an idle crafting turtle or a vanilla crafter with relay and buffer")
 if vanilla then return extras.sampleGrid(s,box,device,stop) end
 return extras.sampleCraft(s,box,device,stop)
@@ -6375,16 +6964,14 @@ elseif cmd=="scan.begin" then
 if type(id)=="table" and id.shell==true and type(id.ff)=="table" then
 local ff,why=extras.shellFluids(id.ff);if not ff then return false,{"invalid",why} end;id.ff=ff
 end
-if pl or next(qs) or #cq>0 or next(lk) or next(extras.writers)
-   or op and (not next(P.scans) or type(id)~="table" or id.mode==3) then
-    return false,{"busy","Wait for active tasks to finish"}
-end
-if P.boxOwner then return false,{"busy","The TBOX is transferring a sample"} end
-if next(ds) or bk.full or #bk.missing>0 then return false,{"recovery","Check recipe storage or recovery state"} end
+if op then return false,{"training","Local scanner is active"} end
+if P.blocked() or bk.full or #bk.missing>0 then return false,{"recovery","Check recipe storage or recovery state"} end
 if type(id)~="table" or not pos(id.mode) or id.mode>3 or type(id.io)~="table" or type(id.ff)~="table" then return false,{"invalid"} end
 local fromBox=true
 local n=cf.commandBox
 if not n then return false,{"tbox_missing","Set the shared TBOX first"} end
+local issue=P.status(n)
+if issue then return false,issue end
 if not n or not peripheral.hasType(n,"inventory") or tn==n or ts[n] or st[n] or qt[n] or extras.ioEndpoint(n) then return false,{"invalid","Check TBOX or scanner"} end
 local selectors,selected
 if id.shell==true then
@@ -6398,6 +6985,7 @@ id.selectors=resolved;id.sel=resolved[1]
 elseif id.mode==2 then
 for i=1,4 do if id.io[i] then
 local k,e=extras.shellPeripheral(id.io[i]);if not k then return false,{"invalid",e} end
+if P.status(k) then return false,P.status(k) end
 if not peripheral.hasType(k,i<=2 and "inventory" or "fluid_storage") then return false,{"invalid","Wrong endpoint type: "..k} end
 id.io[i]=k
 end end
@@ -6410,7 +6998,7 @@ end
 if fromBox and id.mode==1 and id.selectors~=nil then
 if type(id.selectors)~="table" or #id.selectors<1 or #id.selectors>64 then return false,{"invalid","Select 1-64 machine names or types"} end
 local ok=pcall(arr,id.selectors);if not ok then return false,{"invalid","Expected an array of machine selectors"} end
-rg();selectors={};local seen={};local names=peripheral.getNames();table.sort(names)
+rg();selectors={};local seen,unavailable={},{};local names=peripheral.getNames();table.sort(names)
 local function eligible(p)
 return p~=n and p~=tn and not st[p] and not isBox(p) and not qt[p] and not ts[p] and not lk[p] and not P.scanLocks[p]
 and (peripheral.hasType(p,"inventory") or peripheral.hasType(p,"fluid_storage"))
@@ -6426,6 +7014,13 @@ if not selected or (peripheral.hasType(p,"inventory")==peripheral.hasType(select
 end
 end
 if not found then
+    local blocked={}
+    for _,p in ipairs(names) do if mt(key,p,{p}) then blocked[p]=true end end
+    for p in pairs(qt) do if mt(key,p,{p}) then blocked[p]=true end end
+    local issue=P.problem(blocked)
+    if issue then
+        for name in pairs(blocked) do unavailable[name]=true end
+    else
     local hint=""
     for _,p in ipairs(names) do
         if eligible(p) and p:gsub("_%d+$",""):match("[^:]+$")==key:gsub("_%d+$",""):match("[^:]+$") then
@@ -6433,39 +7028,56 @@ if not found then
         end
     end
     return false,{"invalid","No compatible connected machine for "..key..hint}
+    end
 end
 selected=selected or found
 end
+if not selected then return false,P.problem(unavailable) or {"invalid","No compatible machine"} end
 id.sel=selected
 end
 if id.mode==1 and type(id.sel)~="string" then return false,{"invalid","Select a machine"} end
 local io={}
 for i=1,4 do
 local v=id.io[i] or false
+if v and qt[v] then return false,P.status(v) end
 if v and (type(v)~="string" or v==n or v==tn or ts[v]) then return false,{"invalid","Machine endpoint"} end
 io[i]=v
 end
+if id.sel and qt[id.sel] then return false,P.status(id.sel) end
 if id.sel and (id.sel==n or id.sel==tn or ts[id.sel] or isBox(id.sel)) then return false,{"invalid","Scanner cannot be the machine"} end
 for k,a in pairs(id.ff) do if type(k)~="string" or not k:match("^[%w_.%-]+:[%w_./%-]+$") or not pos(a) or a>2147483647 then return false,{"invalid","Fluid input (positive whole mB)"} end end
-local saved=textutils.unserialiseJSON(textutils.serialiseJSON(cf),{parse_empty_array=false})
 local s={owner=b,id=id.ticket or request,source=n,mode=id.mode,sel=id.sel,io=io,ff=id.ff,fromBox=fromBox,selectors=selectors,
-state="pending",saved=saved,lease=os.clock()+30,registered=id.shell==true and id.exact==true}
+state="pending",lease=os.clock()+30,registered=id.shell==true and id.exact==true}
 if type(s.id)~="string" or #s.id>128 then return false,{"invalid"} end
-if id.mode~=3 then
-    if P.scans[s.id] then return false,{"busy","Duplicate scan ticket"} end
-    s.ports={}
+if P.scans[s.id] then return false,{"invalid","Duplicate scan ticket"} end
+s.ports={}
+if id.mode==3 then
+    local device,vanilla,grids=extras.sampleDevice()
+    if not device then
+        local r={{"turtle"},1,{}}
+        local _,why=extras.gridCount(r)
+        return false,P.diagnose(r,"craft",why or "No idle crafting worker")
+    end
+    s.sampleDevice=device;s.sampleVanilla=vanilla
+    s.ports[device]=true
+    if vanilla then
+        for _,g in ipairs(grids) do s.ports[g]=true end
+        s.ports[cf.buffer]=true
+    end
+else
     if s.mode==1 then s.ports[s.sel]=true end
     for i,x in ipairs(io) do if x and (s.mode==2 or i>=3) then s.ports[x]=true end end
     if not next(s.ports) then return false,{"invalid","Select a machine endpoint"} end
     for name in pairs(s.ports) do
-        if P.scanLocks[name] or st[name] or qt[name] or isBox(name) or not peripheral.isPresent(name) then
-            return false,{"busy","Unavailable machine endpoint "..name}
-        end
+        if st[name] or isBox(name) then return false,{"reserved",name} end
+        if not qt[name] and not peripheral.isPresent(name) then return false,{"offline",name} end
     end
-    for name in pairs(s.ports) do P.scanLocks[name]=s end
-    P.scans[s.id]=s;P.boxOwner=s;s.saved=nil
-else extras.training=s end
-rg();dirty=false;op=true;os.queueEvent("scan_ready")
+end
+local issue=P.problem(s.ports) or P.status(n)
+if issue then return false,issue end
+for name in pairs(s.ports) do P.scanLocks[name]=s end
+P.scans[s.id]=s;P.boxOwner=s
+rg();os.queueEvent("scan_ready")
 return true,{id=s.id,machine=s.sel,selectors=selectors}
 end
 local s=P.scans[id] or extras.training
@@ -6553,11 +7165,20 @@ end
 -- allowing another edge. Never resume the lost order or replay its moves.
 function extras.recoverGrid()
     if not fs.exists("grid-active.json") then return end
-    if next(ds) then lg("Grid recovery deferred: other interrupted work requires manual inspection");return end
+    if P.blocked() or extras.gridInFlight then return end
     local ok,why=pcall(function()
         local j=textutils.unserialiseJSON(readBytes("grid-active.json"),{parse_empty_array=false})
         assert(type(j)=="table" and j.version==1 and type(j.grids)=="table" and #j.grids>0 and type(j.inputs)=="table" and type(j.outputs)=="table","Unreadable grid recovery journal")
         local relay,buffer,grids=j.relay,j.buffer,j.grids
+        if relay and extras.relay~=relay and peripheral.isPresent(relay) then
+            -- Never drive the replacement selected during a partial reconnect.
+            extras.discover()
+            for i,n in ipairs(extras.relayOrder) do if n==relay then
+                table.insert(extras.relayOrder,1,table.remove(extras.relayOrder,i))
+                extras.relay=n;extras.gridLow=nil;extras.gridRevision=extras.gridRevision+1
+                cf.firstRelay=n;wr("network.json",cf);break
+            end end
+        end
         assert(relay and extras.relay==relay and peripheral.isPresent(relay),"Recovery relay changed or disconnected")
         extras.power(relay,false)
         sleep(.25)
@@ -6593,6 +7214,10 @@ function extras.recoverGrid()
         local d=snapshot()
         local sources={buffer};for _,n in ipairs(grids) do sources[#sources+1]=n end
         for _,n in ipairs(sources) do
+            assert(not (P.conditions[n] and P.conditions[n].manual),"Manual hold on "..n)
+            assert(not qt[n] or qt[n]=="machine" or qt[n]=="interrupted transfer","Inspect quarantine on "..n)
+        end
+        for _,n in ipairs(sources) do
             while next(d[n].list) do
                 local moved=extras.importItems(n,{mode="blacklist",partition={}},true)
                 d=snapshot()
@@ -6606,18 +7231,26 @@ function extras.recoverGrid()
         -- These endpoints were all unquarantined before this pulse. Preserve
         -- unrelated quarantine entries (including any uncertain storage).
         local clean={};for n,reason in pairs(qt) do clean[n]=reason end
-        for _,n in ipairs(sources) do clean[n]=nil end
+        for _,n in ipairs(sources) do
+            if not (P.conditions[n] and P.conditions[n].manual) and (qt[n]=="machine" or qt[n]=="interrupted transfer") then
+                clean[n]=nil;P.conditions[n]=nil
+            end
+        end
         wr("quarantine.json",clean)
-        for _,n in ipairs(sources) do qt[n]=nil;invalidate(n) end
+        for _,n in ipairs(sources) do qt[n]=clean[n];invalidate(n) end
         fs.delete("grid-active.json")
-        lg("Interrupted vanilla craft recovered to storage; submit the remaining work again")
+        ds.gridRecovery=nil;extras.gridIssue=nil;extras.refresh=true;rc=P.blocked()
+        lg("Interrupted vanilla craft recovered to storage. Submit the remaining work again.")
     end)
     if not ok then
-        ds.gridRecovery=true;rc=true
-        lg("Grid recovery stopped: "..tostring(why)..". Inspect inventories or restore storage/connectivity and restart.")
+        ds.gridRecovery=true
+        if extras.gridIssue~=tostring(why) then lg("Grid recovery waiting: "..tostring(why)) end
+        extras.gridIssue=tostring(why)
     end
 end
-extras.recoverGrid()
+P.loadWork()
+P.restoreScan()
+P.review()
 local h={rx,loop,ui,extras.capacityWorker};h[#h+1]=extras.scanWorker;h[#h+1]=extras.gridWorker;h[#h+1]=extras.stockWorker;h[#h+1]=extras.watchdog;for i=1,math.min(32,math.max(1,cf.transferWorkers or 16)) do h[#h+1]=worker end
 parallel.waitForAny(table.unpack(h))
 end
