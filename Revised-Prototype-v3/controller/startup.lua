@@ -727,9 +727,21 @@ end
 local mn,lk,rs,qs,ts,ds={},{},{},{},{},{}
 if rc then ds.recovery=true end
 local qt=rd("quarantine.json","{}")
+ioState.conditions={}
+for n,row in pairs(qt) do
+if type(row)=="table" and row.scan then
+qt[n]=row.reason or "machine"
+row.reason=nil;ioState.conditions[n]=row
+elseif row=="machine" then ioState.conditions[n]={legacy=true} end
+end
 function ioState.saveHolds(holds)
 local saved={}
 for n,why in pairs(holds) do if why~="cleanup" then saved[n]=why end end
+for n,c in pairs(ioState.conditions) do
+if c.scan and (c.scanning or saved[n]=="machine" or saved[n]=="unconfirmed transfer") then
+saved[n]={scan=true,reason=saved[n] or "machine",items=c.items,fluids=c.fluids,ignore=c.ignore,inventory=c.inventory,tank=c.tank}
+end
+end
 wr("quarantine.json",saved)
 end
 function ioState.uncertain(a,b)
@@ -1385,7 +1397,7 @@ return true
 end
 local keep=extras.protected
 local P={cursor={},idle={}}
-P.scanLocks={};P.scans={};P.cleanSince={};P.conditions={};P.reasons={}
+P.scanLocks={};P.scans={};P.cleanSince={};P.conditions=ioState.conditions;P.reasons={}
 function P.blocked()
 for k in pairs(ds) do if k~="gridRecovery" then return true end end
 return false
@@ -5044,9 +5056,10 @@ if type(x)~="table" or type(x.amount)~="number" or x.amount<0 or x.amount>0 and 
 if x.amount>0 then totals[x.name]=(totals[x.name] or 0)+x.amount end
 end
 for k,a in pairs(totals) do
-if a>((c.fluids or {})[k] or 0) then if probe then probe.fluids=totals end;return "tank contains "..a.." mB "..k end
+if not (c.ignore and c.ignore[k]) and a>((c.fluids or {})[k] or 0) then if probe then probe.fluids=totals;probe.occupied=true end;return "tank contains "..a.." mB "..k end
 end
 end
+if probe and probe.items then probe.occupied=true end
 return reason
 end
 function extras.workerIdle(n)
@@ -5970,7 +5983,7 @@ extras.importItems(n,policy,true)
 end
 if probe.fluids then
 policy.source={}
-for k,a in pairs(probe.fluids) do policy.source[k]=math.max(0,a-((c.fluids or {})[k] or 0)) end
+for k,a in pairs(probe.fluids) do if not (c.ignore and c.ignore[k]) then policy.source[k]=math.max(0,a-((c.fluids or {})[k] or 0)) end end
 extras.importFluids(n,policy)
 end
 policy.source=nil
@@ -7214,15 +7227,68 @@ end
 local gr={1,2,3,5,6,7,9,10,11}
 local dirty=false
 P.results={};P.resultOrder={}
-function P.marker(s,v)
-local id=P.track(v)
+function P.oldScanHold(p)
+local c=P.conditions[p]
+return qt[p]=="machine" and c and c.legacy and not (p==tn or st[p] or ts[p] or isBox(p) or p==cf.buffer or extras.vanilla(p) or extras.outputOnly[p] or P.busy(p) or held(p) or P.reconnecting(p))
+end
+function P.recheckSample(p)
+if not P.oldScanHold(p) then return false end
+local probe={}
+local ok=pcall(P.checkEndpoint,p,"machine",probe)
+return ok and probe.occupied==true and P.oldScanHold(p)
+end
+function P.guardSample(v,before,ignore)
+local guards={}
+local needed=false
+for i,n in ipairs(v) do if n then
+local c=guards[n] or {scan=true,scanning=true}
+guards[n]=c
+if i<=2 then
+c.inventory=true
+if next(before[i]) then
+c.items={}
+for slot,x in pairs(before[i]) do c.items[tostring(slot)]={x.name,x.count,x.nbt} end
+end
+else
+c.tank=true;c.fluids=before[i];c.ignore=next(ignore) and ignore or nil
+end
+if next(before[i]) or qt[n] then needed=true end
+end end
+if not needed then return end
+for n in pairs(guards) do
+assert(not qt[n] or qt[n]=="machine" and (P.conditions[n] or {}).legacy,"Hold changed on "..n)
+end
+local prev={}
+for n,c in pairs(guards) do
+prev[n]={P.conditions[n],qt[n]}
+P.conditions[n]=c;qt[n]=nil
+end
+local ok,e=pcall(ioState.saveHolds,qt)
+if not ok then
+for n,old in pairs(prev) do P.conditions[n]=old[1];qt[n]=old[2] end
+error(e,0)
+end
+for n in pairs(guards) do
+P.checks[n]=nil;P.cleanSince[n]=nil;P.reasons[n]=nil;invalidate(n)
+end
+return guards
+end
+function P.marker(s,v,before,ignore)
+local id=before and P.guardSample(v,before,ignore) or P.track(v)
 if s and s.ports then s.dirty=id else dirty=id end
 end
 function P.unmark(s)
 local localScan=not (s and s.ports)
 local key
 if localScan then key=dirty;dirty=false else key=s.dirty;s.dirty=false end
-if key==true then P.gridClear() else P.untrack(key) end
+if type(key)=="table" then
+local release=false
+for n,c in pairs(key) do
+c.scanning=nil
+if not qt[n] then P.conditions[n]=nil;release=true end
+end
+if release then ioState.saveHolds(qt) end
+elseif key==true then P.gridClear() else P.untrack(key) end
 end
 function P.releaseBox(s)
 if s and P.boxOwner==s then P.boxOwner=nil end
@@ -7243,9 +7309,19 @@ if #P.resultOrder>128 then P.results[table.remove(P.resultOrder,1)]=nil end
 end
 if not op then rg();rf();os.queueEvent("schedule") end
 end
+function P.emptyScanHold(key)
+local v=P.active[key]
+if not v then return end
+for i,n in ipairs(v) do if n then
+local c=P.conditions[n]
+if not c or not c.scan then c={scan=true};P.conditions[n]=c end
+if i<=2 then c.inventory=true else c.tank=true end
+end end
+end
 function P.learn(s)
 local ok,result=pcall(extras.train,s)
 if s.dirty then
+if s.mode~=3 then P.emptyScanHold(s.dirty) end
 for name in pairs(s.ports) do P.isolate(name,ts[name] and "turtle" or "machine") end
 local saved,e=pcall(ioState.saveHolds,qt)
 if not saved then lg(e);ds.scan=true;rc=true
@@ -7423,7 +7499,8 @@ n=md==2 and (ii or oo or fi or fo) or n;assert(n)
 r[1]={(n:gsub("_%d+$",""))}
 local endpoints={ii or false,oo or false,fi or false,fo or false}
 for i,x in ipairs(endpoints) do if x then
-assert(not st[x] and not isBox(x) and not qt[x],"Machine I/O unavailable: "..x)
+local adopted=qt[x]=="machine" and (session and session.adopt and session.adopt[x] or not session and (x==ii or x==fi) and P.recheckSample(x))
+assert(not st[x] and not isBox(x) and (not qt[x] or adopted),"Machine I/O unavailable: "..x)
 assert(peripheral.hasType(x,i<=2 and "inventory" or "fluid_storage"),x)
 end end
 if md==2 and not (session and session.registered) then assert(ii~=oo or not ii,"Item I/O must be separate") end
@@ -7503,7 +7580,11 @@ assert(left==0,"Insufficient "..k.." in storage")
 end
 assert(#h>0,"No ingredients")
 if stop() then return {} end
-P.marker(session,endpoints)
+local ignore={}
+if fi and fi==fo and not next(ff) then
+for k in pairs(before[3]) do ignore[k]=true end
+end
+P.marker(session,endpoints,before,ignore)
 local receipts=mv(h,"scan")
 local transferred,added={},{}
 local issue=receipts.error
@@ -7544,7 +7625,7 @@ if x and P.same(now[2][p[3]],x) then p[4]=x.maxCount or 1 end
 end
 for name,a in pairs(now[4]) do
 local delta=a-(before[4][name] or 0)-(fi==fo and (state.fluids[name] or 0) or 0)
-if delta>0 then products[#products+1]={"~"..name,delta,0,1} end
+if delta>0 and not ignore[name] and not (fi==fo and ff[name]) then products[#products+1]={"~"..name,delta,0,1} end
 end
 table.sort(products,function(a,b)
 if (a[3]==0)~=(b[3]==0) then return b[3]==0 end
@@ -7674,9 +7755,11 @@ table.sort(consumed)
 for _,slot in ipairs(consumed) do item(staged[slot].name,slot,transferred[slot]-state.items[slot]) end
 local consumedFluids={}
 for k,a in pairs(added) do consumedFluids[k]=a-(state.fluids[k] or 0) end
+if md==2 and fi and fi~=fo and not next(ff) then
 for k,a in pairs(before[3]) do
 local decrease=math.max(0,a-(state.now[3][k] or 0))
-if decrease>0 then consumedFluids[k]=(consumedFluids[k] or 0)+decrease end
+if decrease>0 then consumedFluids[k]=decrease end
+end
 end
 for k,a in pairs(consumedFluids) do if a>0 then r[4][#r[4]+1]={k,a} end end
 table.sort(r[4],function(a,b)return a[1]<b[1] end)
@@ -7710,6 +7793,7 @@ if dirty then
 if not ok then
 if n==3 then ds.scan=true;rc=true
 else
+P.emptyScanHold(dirty)
 for i,x in ipairs(io) do if x and (n==2 or i>=3) then qt[x]="machine" end end;if n==1 and sel then qt[sel]="machine" end
 local a,b=pcall(ioState.saveHolds,qt);if not a then lg(b);ds.scan=true;rc=true end
 end
@@ -8005,7 +8089,7 @@ end
 end
 function extras.scanAPI(cmd,id,x,y,b,request,primary)
 if cmd=="scan.info" then
-local excluded={};for _,n in ipairs(peripheral.getNames()) do if st[n] or isBox(n) or qt[n] or ts[n] or P.scanLocks[n] then excluded[n]=true end end
+local excluded={};for _,n in ipairs(peripheral.getNames()) do if st[n] or isBox(n) or qt[n] and not P.oldScanHold(n) or ts[n] or P.scanLocks[n] then excluded[n]=true end end
 local totals={}
 if id==true then
 local q=reads();for _,n in ipairs(ft) do q.add(n,"tanks") end;local data=q.run(true)
@@ -8042,6 +8126,12 @@ local issue=P.status(n)
 if issue then return false,issue end
 if not n or not peripheral.hasType(n,"inventory") or tn==n or ts[n] or st[n] or qt[n] or extras.ioEndpoint(n) then return false,{"invalid","Check TBOX or scanner"} end
 local selectors,selected
+local adopt={}
+local function preloaded(p)
+if id.mode==3 or not p or qt[p]~="machine" then return false end
+if adopt[p]==nil then adopt[p]=P.recheckSample(p) end
+return adopt[p]
+end
 if id.shell==true then
 if id.mode==1 and type(id.selectors)=="table" then
 if #id.selectors<1 or #id.selectors>64 or not pcall(arr,id.selectors) then return false,{"invalid","Select 1-64 machine names or types"} end
@@ -8053,7 +8143,7 @@ id.selectors=resolved;id.sel=resolved[1]
 elseif id.mode==2 then
 for i=1,4 do if id.io[i] then
 local k,e=extras.shellPeripheral(id.io[i]);if not k then return false,{"invalid",e} end
-if P.status(k) then return false,P.status(k) end
+if P.status(k) and not (adopt[k] or (i==1 or i==3) and preloaded(k)) then return false,P.status(k) end
 if not peripheral.hasType(k,i<=2 and "inventory" or "fluid_storage") then return false,{"invalid","Wrong endpoint type: "..k} end
 id.io[i]=k
 end end
@@ -8066,8 +8156,8 @@ if fromBox and id.mode==1 and id.selectors~=nil then
 if type(id.selectors)~="table" or #id.selectors<1 or #id.selectors>64 then return false,{"invalid","Select 1-64 machine names or types"} end
 local ok=pcall(arr,id.selectors);if not ok then return false,{"invalid","Expected an array of machine selectors"} end
 rg();selectors={};local seen,unavailable={},{};local names=peripheral.getNames();table.sort(names)
-local function eligible(p)
-return p~=n and p~=tn and not st[p] and not isBox(p) and not qt[p] and not ts[p] and not lk[p] and not P.scanLocks[p]
+local function eligible(p,retry)
+return p~=n and p~=tn and not st[p] and not isBox(p) and (not qt[p] or retry and preloaded(p)) and not ts[p] and not lk[p] and not P.scanLocks[p]
 and (peripheral.hasType(p,"inventory") or peripheral.hasType(p,"fluid_storage"))
 and (not (id.noFluids or id.secondary) or peripheral.hasType(p,"inventory"))
 and (not next(id.ff) or peripheral.hasType(p,"fluid_storage"))
@@ -8076,10 +8166,13 @@ for _,key in ipairs(id.selectors) do
 if type(key)~="string" or not key:match("^[%w_.:/%-]+$") or key=="turtle" or seen[key] then return false,{"invalid","Invalid or duplicate machine selector"} end
 seen[key]=true;selectors[#selectors+1]=key
 local found
+for pass=1,2 do
 for _,p in ipairs(names) do
-if eligible(p) and mt(key,p,{p}) then
+if mt(key,p,{p}) and eligible(p,pass==2) then
 if not selected or (peripheral.hasType(p,"inventory")==peripheral.hasType(selected,"inventory") and (id.noFluids or peripheral.hasType(p,"fluid_storage")==peripheral.hasType(selected,"fluid_storage"))) then found=p;break end
 end
+end
+if found or not next(qt) then break end
 end
 if not found then
 local blocked={}
@@ -8107,16 +8200,16 @@ if id.mode==1 and type(id.sel)~="string" then return false,{"invalid","Select a 
 local io={}
 for i=1,4 do
 local v=id.io[i] or false
-if v and qt[v] then return false,P.status(v) end
+if v and qt[v] and not (adopt[v] or (i==1 or i==3) and preloaded(v)) then return false,P.status(v) end
 if v and (type(v)~="string" or v==n or v==tn or ts[v]) then return false,{"invalid","Machine endpoint"} end
 io[i]=v
 end
-if id.sel and qt[id.sel] then return false,P.status(id.sel) end
+if id.sel and qt[id.sel] and not preloaded(id.sel) then return false,P.status(id.sel) end
 if id.sel and (id.sel==n or id.sel==tn or ts[id.sel] or isBox(id.sel)) then return false,{"invalid","Scanner cannot be the machine"} end
 for k,a in pairs(id.ff) do if type(k)~="string" or not k:match("^[%w_.%-]+:[%w_./%-]+$") or not pos(a) or a>2147483647 then return false,{"invalid","Fluid input (positive whole mB)"} end end
 local s={owner=b,id=id.ticket or request,source=n,mode=id.mode,sel=id.sel,io=io,ff=id.ff,fromBox=fromBox,selectors=selectors,
 state="pending",lease=os.clock()+30,registered=id.shell==true and id.exact==true,
-chance=id.chance,secondary=id.secondary,seconds=id.seconds,noFluids=id.noFluids}
+chance=id.chance,secondary=id.secondary,seconds=id.seconds,noFluids=id.noFluids,adopt=adopt}
 if s.secondary and not (s.mode==1 and peripheral.hasType(s.sel,"inventory") or s.mode==2 and s.io[2]) then return false,{"invalid","A failure item needs an item output"} end
 if type(s.id)~="string" or #s.id>128 then return false,{"invalid"} end
 if P.scans[s.id] then return false,{"invalid","Duplicate scan ticket"} end
@@ -8143,7 +8236,12 @@ if st[name] or isBox(name) then return false,{"reserved",name} end
 if not qt[name] and not peripheral.isPresent(name) then return false,{"offline",name} end
 end
 end
-local issue=P.problem(s.ports) or P.status(n)
+local check={}
+for name in pairs(s.ports) do
+if not adopt[name] then check[name]=true
+elseif not P.oldScanHold(name) then return false,P.status(name) or {"reserved",name} end
+end
+local issue=P.problem(check) or P.status(n)
 if issue then return false,issue end
 for name in pairs(s.ports) do P.scanLocks[name]=s end
 P.scans[s.id]=s;P.boxOwner=s
