@@ -79,10 +79,10 @@ return api
 ["autostock.lua"]=[====[return require("cli")("autostock", ...)
 ]====],
 ["cli.lua"]=[====[local help={
-recipe="recipes storage\nrecipes list [search]\nrecipes get <number|item|@controller-id>\nrecipes timed <number|@controller-id> <seconds|off>\nrecipes delete <number>\nThe singular recipe command works too.",
+recipe="recipes list [search]\nrecipes get <number|item|@controller-id>\nrecipes delete <number>\nrecipes timed <number|@controller-id> <seconds|off>\nThe singular recipe command works too.",
 tasks="tasks [list]\ntasks get <number|order-id>\ntasks end <number|order-id>\nNumbers come from the last tasks list on this computer. cancel also works.",
 craft="craft\nTest the middle 3x3 of the shared item TBOX using an idle crafting turtle first. Confirm with y/N.",
-scan='scan {assembler} false 80 true\nscan {assembler} false 80 false 5\nUse false for no fluids or give fluid:mB. The percentage is the chance of success. true counts each other item as a failure. false requires seconds.\nscan <registered-name|machine> [fluid:mB, ...]\nscan {machine_type,machine_name,...} [fluid:mB, ...]\nExample: scan SBF1 water:100, biofuel:300',
+scan='scan <registered-name|machine> [fluid:mB, ...]\nscan {machine_type,machine_name,...} [fluid:mB, ...]\nExample: scan SBF1 water:100, biofuel:300\nscan {assembler} false 80 true\nscan {assembler} false 80 false 5\nscan SBF1 water:100, biofuel:300 80 false 5\nUse false for no fluids. The percentage is the chance of success. Use true when each failure gives an item or false followed by a timeout in seconds.',
 register='register {item_in,item_out,fluid_in,fluid_out} <name>\nUse false for unused ports. Example: register {input_1,output_1,false,false} SBF1\nregister list | register delete <name> (local only)',
 submit="submit status <order-id>\nsubmit <id> <count> [autoRequest]\nDefault false. Fluid counts are mB; true delivers to the appropriate TBOX after production.",
 request='request <id> <count> [fluid:mB, ...]\nMove available resources to the item/fluid TBOX.',
@@ -192,23 +192,24 @@ p.ff=fluids(rest)
 end
 return p
 end
-local function selectProduct(rows,p)
+local function productNames(rows)
 local names={}
 for key in pairs(rows) do names[#names+1]=key end
 table.sort(names)
 assert(#names>0,"No output to save")
+return names
+end
+local function selectProduct(rows,names)
 if #names==1 then return names[1] end
 for i,key in ipairs(names) do
 local quantity=0
 for _,r in ipairs(rows[key]) do quantity=quantity+r[2] end
 print(i.."  "..quantity..(key:sub(1,1)=="~" and " mB " or " x ")..key:gsub("^~",""))
 end
-if not p.chance then print("A keeps all outputs as required products.") end
 while true do
 write("Primary output number (Enter to discard) ")
 local answer=trim(read())
 if answer=="" then return end
-if not p.chance and answer:lower()=="a" then return false end
 if answer:match("^%d+$") and names[tonumber(answer)] then return names[tonumber(answer)] end
 print("Select a listed number.")
 end
@@ -370,8 +371,7 @@ assert(type(r.token)=="string" and r.token~="","Controller did not supply a conf
 end
 local function showTask(r)
 assert(type(r)=="table" and type(r.id)=="string" and type(r.state)=="number","Invalid order status")
-local line="Order "..r.id.." "..tostring(r.status).."  parallel "..(r.parallel or 0)
-for item,n in pairs(r.providers or {}) do if n>1 then line=line.."  pm"..n.." "..item end end
+local line="Order "..r.id.." "..tostring(r.status)
 for _,machine in ipairs(r.machines or {}) do
 if machine.waiting then line=line.." - "..tostring(machine.waiting) end
 end
@@ -630,7 +630,11 @@ end
 local function machineStatus(m)
 local a,d=m.activity,m.needs
 if m.waiting then return m.waiting end
-if a=="outcome" then return "Waiting for "..m.item.." or failure items ("..d.." attempts pending)" end
+if a=="outcome" then
+local line="Waiting for "..m.item.." or failure items ("..d..(d==1 and " attempt pending)" or " attempts pending)")
+if m.supplied then line=line.."  "..m.supplied.." supplied, "..m.successes.." successes, "..m.failures.." failure items" end
+return line
+end
 if a=="timed" then return string.format("Waiting for %s, retry in %.1fs",m.item,d) end
 if a=="processing" then return "Waiting for visible inputs to be consumed for "..m.item end
 if a=="behind" then return "Waiting for order "..tostring(d).." to finish" end
@@ -759,25 +763,43 @@ while true do
 local r=call("scan.status",ticket)
 if r.state=="confirm" then
 local primary
+local names=productNames(r.recipes)
 if p.chance then
 print("Success "..p.chance.."%  "..(p.secondary and "One failure per secondary item" or "Wait "..p.seconds.."s after consumption"))
+primary=selectProduct(r.recipes,names)
+if not primary then call("scan.finish",ticket,false,false);ticket=nil;print("Recipe discarded.");return end
+if #names>1 then print("Only the primary product will be saved. Discard a failed sample.") end
+names={primary}
 end
-local first=next(r.recipes)
-if c=="scan" and (p.chance or first and next(r.recipes,first)) then
-primary=selectProduct(r.recipes,p)
-if primary==nil then call("scan.finish",ticket,false,false);ticket=nil;print("Recipe discarded.");return end
-if primary then print("Only the primary product will be saved."..(p.chance and " Discard a failed sample." or "")) end
-end
-for k,g in pairs(primary and {[primary]=r.recipes[primary]} or r.recipes) do for _,recipe in ipairs(g) do
-print(recipe[2]..(k:sub(1,1)=="~" and " mB " or " x ")..k:gsub("^~",""))
+local choose=c=="scan" and #names>1
+for i,k in ipairs(names) do for _,recipe in ipairs(r.recipes[k]) do
+print((choose and i.."  " or "")..recipe[2]..(k:sub(1,1)=="~" and " mB " or " x ")..k:gsub("^~",""))
 for _,x in ipairs(recipe[3]) do
 local amount=0;for i=3,#x,2 do amount=amount+x[i] end
 print("  "..amount.." x "..x[1])
 end
 for _,x in ipairs(recipe[4]) do print("  "..x[2].." mB "..x[1]) end
 end end
+if choose then print("Y saves all outputs. Primary output number saves only that product.") end
 write("Save recipe? [y/N] ")
-local answer=read():lower();local keep=answer=="y" or answer=="yes"
+local answer=read():lower()
+if choose and (answer=="a" or answer:match("^%d+$")) then
+if answer~="a" then
+primary=names[tonumber(answer)]
+while not primary do
+write("Select a listed number or press Enter to discard. ")
+local choice=trim(read())
+if choice=="" then break end
+primary=names[tonumber(choice)]
+end
+end
+if primary or answer=="a" then
+print(primary and "Only the primary product will be saved. "..primary or "Saving all outputs.")
+write("Save recipe? [y/N] ")
+answer=read():lower()
+end
+end
+local keep=answer=="y" or answer=="yes"
 call("scan.finish",ticket,keep,p.exact==true,primary);ticket=nil
 print(keep and "Recipe saved." or "Recipe discarded.");return
 elseif r.state=="error" or r.state=="cancelled" then ticket=nil;error(r.message or "Cancelled",0) end
