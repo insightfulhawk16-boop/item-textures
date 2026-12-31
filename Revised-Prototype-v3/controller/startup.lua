@@ -1660,7 +1660,7 @@ if m.r[12] then
 progress.target=o[1][j[2]][3]+(j[17][1].credit or 0)
 progress.batches=m.batches
 progress.retry=m.retry
-if m.r[13] then progress.produced=m.produced;progress.failures=m.failures end
+if m.r[13] then progress.produced=m.produced;progress.failures=m.failures;progress.placed=m.placed end
 end
 for _,row in ipairs(m.order) do progress.sent[row.key]=row.sent end
 for i,w in ipairs(j[17]) do
@@ -1796,6 +1796,15 @@ end
 end
 return true
 end
+function P.feedSlot(r,placed,key,slot)
+if not r[13] or placed and placed[tostring(slot)]==key then return true end
+for _,x in ipairs(r[3]) do
+if x[1]==key then
+for i=2,#x,2 do if x[i]==slot then return true end end
+end
+end
+return false
+end
 function P.readRunning(q,ss,remaining)
 local ticket=P.tickets[q[1]]
 local result,totals={},P.totals(ss)
@@ -1820,8 +1829,9 @@ for s,x in pairs(values) do base[index][index<=2 and tonumber(s) or s]=index<=2 
 end
 P.lower(base,frame)
 local sent,visible={},{}
+local placed=info.progress and info.progress.placed
 for s,x in pairs(frame[1]) do
-if per[x.name] and not keep(r,v,v[1],s) then visible[x.name]=(visible[x.name] or 0)+P.delta(base[1][s],x) end
+if per[x.name] and (v[1]~=v[2] or P.feedSlot(r,placed,x.name,s)) and not keep(r,v,v[1],s) then visible[x.name]=(visible[x.name] or 0)+P.delta(base[1][s],x) end
 end
 for name,a in pairs(frame[3]) do visible["~"..name]=a-(base[3][name] or 0) end
 local output=0
@@ -1848,7 +1858,7 @@ observed=output>=owed and sets or math.min(sets,math.ceil(output/unit))
 end
 if r[12]==true and observed<sets then
 for slot,x in pairs(frame[2]) do
-if x.name~=k and not (v[1]==v[2] and per[x.name]) and not keep(r,v,v[2],slot) then observed=math.min(sets,observed+P.delta(base[2][slot],x)) end
+if x.name~=k and not (v[1]==v[2] and per[x.name] and P.feedSlot(r,placed,x.name,slot)) and not keep(r,v,v[2],slot) then observed=math.min(sets,observed+P.delta(base[2][slot],x)) end
 end
 end
 for key,a in pairs(per) do
@@ -1925,7 +1935,7 @@ end
 end
 if sets>0 then
 for key,a in pairs(per) do sent[key]=math.min(sets*a,sent[key]) end
-result[#result+1]={name=n,ports=v,base=base,key=k,r=r,per=per,slots=slots,sent=sent,batches=sets,credit=credit,owed=owed,retry=progress and progress.retry,produced=progress and progress.produced,failures=progress and progress.failures}
+result[#result+1]={name=n,ports=v,base=base,key=k,r=r,per=per,slots=slots,sent=sent,placed=placed,batches=sets,credit=credit,owed=owed,retry=progress and progress.retry,produced=progress and progress.produced,failures=progress and progress.failures}
 else
 q.emptyPorts[#q.emptyPorts+1]=n
 end
@@ -2783,7 +2793,7 @@ end
 end
 return P.rotate(t,r)
 end
-local function mv(h,phase,gridOutput)
+local function mv(h,phase,gridOutput,removed)
 if not cf.verifyTransfers and gridOutput and (phase=="i" or phase=="o") then
 local counts,moves,groups,by={},{},{},{}
 local at=cf.profileTransfers and os.epoch("utc")
@@ -2878,6 +2888,7 @@ counts.unknown=counts.unknown or {};counts.unknown[i]=true
 fail(i,z);return
 end
 counts[i]=z
+if removed and z>0 then removed[x[2]]=(removed[x[2]] or 0)+z end
 if d and z>0 then d.sum=d.sum+z;d.ids[#d.ids+1]=i end
 end
 end
@@ -3194,14 +3205,15 @@ local cap=extras.capacity(m.v[3],key,now.tank)
 if cap and g.left+(now[3][key] or 0)>cap then return end
 volume=volume+g.left;g.slots[1]={0,g.left}
 end
+local h={}
 if volume>0 then
 local total=extras.capacity(m.v[3],nil,now.tank)
+if not total and #m.order>1 then h.meter=true end
 for _,a in pairs(now[3]) do volume=volume+a end
 if total and volume>total then return end
 end
 if #groups>0 and not P.pack(m,now,groups) then return end
 for _,g in ipairs(fluid) do groups[#groups+1]=g end
-local h={}
 for _,g in ipairs(groups) do
 local at=1
 for _,part in ipairs(g.parts) do
@@ -3242,7 +3254,6 @@ end
 hi=math.min(hi,fed+math.max(0,m.r[10]-math.ceil(have/row.per)))
 end
 end
-if m.v[3] and not extras.capacity(m.v[3],nil,now.tank) then hi=math.min(hi,fed+1) end
 while lo<hi do
 local mid=math.ceil((lo+hi)/2)
 local h=P.layout(m,now,mid)
@@ -3285,6 +3296,18 @@ if next(staged) then return end
 end
 return h,goal
 end
+function P.noteSlots(m,h)
+if not m.r[13] or m.v[1]~=m.v[2] then return end
+local changed=false
+for _,x in ipairs(h) do
+if x[4]>0 and not m.byName[x[6]].preferred[x[4]] then
+local s=tostring(x[4])
+m.placed=m.placed or {}
+if m.placed[s]~=x[6] then m.placed[s]=x[6];changed=true end
+end
+end
+return changed
+end
 function P.prepare(j,v,t,now,lead)
 if not now then return false end
 local m=P.pattern(j,t,v)
@@ -3304,7 +3327,7 @@ m.goal=0
 for _,row in ipairs(m.order) do m.goal=math.max(m.goal,math.ceil(row.sent/row.per)) end
 end
 m.retry=j.carry.retry;m.first={};m.base=j.carry.base;j.provider=m
-m.produced=j.carry.produced;m.failures=j.carry.failures
+m.produced=j.carry.produced;m.failures=j.carry.failures;m.placed=j.carry.placed
 return true
 end
 if m.depot and next(now[1]) then
@@ -3318,6 +3341,7 @@ end
 if m.r[13] then m.offerLimit=math.min(m.batches,math.ceil(t[j[2]][3]/m.r[2])) end
 local h,goal=P.offer(m,now)
 if not h or #h==0 then return false end
+P.noteSlots(m,h)
 m.goal=goal;m.first=h;m.base=P.copy(now);j.provider=m
 return true
 end
@@ -3724,6 +3748,51 @@ end
 end
 m.filtered=nil
 end
+function P.meteredTransfer(j,h)
+local m=j.provider
+local limit,fed=m.goal,P.fed(m)
+local result,liquids,items={},{},{}
+for i,x in ipairs(h) do
+if x[2]==0 then
+local ids=liquids[x[6]] or {}
+liquids[x[6]]=ids;ids[#ids+1]=i
+else items[#items+1]=i end
+end
+local function move(ids)
+local batch,index,left={},{},{}
+for _,i in ipairs(ids) do
+local x=h[i]
+local row=m.byName[x[6]]
+local needed=left[row] or limit*row.per-row.sent
+local n=math.min(needed,x[5])
+if n>0 then
+left[row]=needed-n
+if n<x[5] then x[5]=n end
+batch[#batch+1]=x;index[#batch]=i
+end
+end
+if #batch==0 or j.stop then return 0 end
+local moved=mv(batch,"i")
+local total=0
+for i,id in ipairs(index) do
+result[id]=moved[i];total=total+(moved[i] or 0)
+end
+result.error=moved.error;result.unknown=moved.unknown
+return total
+end
+for _,row in ipairs(m.order) do
+if fl(row.key) then
+local amount=row.sent
+if liquids[row.key] then amount=amount+move(liquids[row.key]) end
+if result.error or j.stop then return result end
+local sets=math.floor(amount/row.per)
+if sets==fed and amount>sets*row.per then sets=sets+1 end
+limit=math.min(limit,sets)
+end
+end
+move(items)
+return result
+end
 function P.depotTransfer(j,h)
 local m=j.provider
 local first=h[1]
@@ -3821,6 +3890,7 @@ if not ok then j[10]=0;j[18]=tostring(e);extras.release(j) end
 else
 local phase=j[14]
 if phase=="i" and j.provider and j.provider.depot then phase="depot" end
+if phase=="i" and j[15].meter then phase="meter" end
 j[20]=nil;cm[#cm+1]={j[9],j[15],phase,j};if #cm==1 then os.queueEvent("transfer") end
 end
 return true
@@ -3857,11 +3927,12 @@ x.offset=#moves;x.skip=x[4].stop and phase=="i"
 if not x.skip then for _,move in ipairs(x[2]) do moves[#moves+1]=move end end
 jobs[#jobs+1]=x
 until not cm[1] or cm[1][3]~=phase or #moves+#cm[1][2]>64 or #jobs>=64
-if phase=="depot" then
+if phase=="depot" or phase=="meter" then
+local transfer=phase=="depot" and P.depotTransfer or P.meteredTransfer
 local calls={}
 for _,x in ipairs(jobs) do
 calls[#calls+1]=function()
-local ok,result=pcall(P.depotTransfer,x[4],x[2])
+local ok,result=pcall(transfer,x[4],x[2])
 extras.release(x[4]);aq[#aq+1]={x[1],ok,result}
 if #aq==1 then os.queueEvent("schedule") end
 end
@@ -3910,6 +3981,10 @@ P.remember(m,x,amount);j[7]=nt;j.fed=true
 elseif x[4]>0 and not m.depot then
 local skip=m.denied[x[6]] or {};m.denied[x[6]]=skip;skip[x[4]]=true
 end
+end
+if j[15].meter then
+m.goal=0
+for _,row in ipairs(m.order) do m.goal=math.max(m.goal,math.ceil(row.sent/row.per)) end
 end
 if not m.depot or not m.due then m.due=nt+P.interval() end
 end
@@ -4072,7 +4147,7 @@ end
 end
 function P.hasFeed(m,frame)
 for slot,x in pairs(frame[1]) do
-if m.byName[x.name] and not keep(m.r,m.v,m.v[1],slot) and P.delta(m.base[1][slot],x)>0 then return true end
+if m.byName[x.name] and (m.v[1]~=m.v[2] or P.feedSlot(m.r,m.placed,x.name,slot)) and not keep(m.r,m.v,m.v[1],slot) and P.delta(m.base[1][slot],x)>0 then return true end
 end
 for name,count in pairs(frame[3]) do
 if m.byName["~"..name] and count>(m.base[3][name] or 0) then return true end
@@ -4082,7 +4157,7 @@ end
 function P.visibleSets(m,frame)
 local held={}
 for slot,x in pairs(frame[1]) do
-if m.byName[x.name] and not keep(m.r,m.v,m.v[1],slot) then
+if m.byName[x.name] and (m.v[1]~=m.v[2] or P.feedSlot(m.r,m.placed,x.name,slot)) and not keep(m.r,m.v,m.v[1],slot) then
 held[x.name]=(held[x.name] or 0)+P.delta(m.base[1][slot],x)
 end
 end
@@ -4337,6 +4412,7 @@ P.bind(m,o[1],false)
 local h,goal=P.offer(m,frame)
 if h and #h>0 then
 m.goal=goal
+if P.noteSlots(m,h) then P.checkpoint(o,j) end
 send(o,j,"i",h)
 end
 return false
@@ -4654,7 +4730,14 @@ if not z then for i in pairs(o[7]) do
 local j=o[2][i];local v=j[6] or {}
 x.jobs.running=x.jobs.running+1
 local machine={item=o[1][j[2]][1],seconds=type(j[1][12])=="number" and j[1][12] or nil,chance=j[1][13],secondary=j[1][12]==true,id=v[5] or v[2] or v[4] or v[1],endpoints=v,phase=j[14],batch=j[12],waiting=j.provider and j.provider.readError}
-if details then machine.activity,machine.needs=P.activity(o,j) end
+if details then
+machine.activity,machine.needs=P.activity(o,j)
+if machine.secondary and j.provider then
+machine.supplied=P.fed(j.provider)
+machine.successes=math.floor((j.provider.produced or 0)/j[1][2])
+machine.failures=j.provider.failures or 0
+end
+end
 x.providers=x.providers or {}
 if not (j.provider and j.provider.head) then x.providers[machine.item]=(x.providers[machine.item] or 0)+1 end
 x.machines[#x.machines+1]=machine
@@ -5728,7 +5811,7 @@ local result
 if policy.surplus then
 local lock={[7]=os.epoch("utc")}
 if not extras.claim(lock,jobs) then extras.release(lock);return 0 end
-local ok,receipt=pcall(mv,jobs,"o")
+local ok,receipt=pcall(mv,jobs,"o",nil,policy.moved)
 extras.release(lock)
 if not ok then error(receipt,0) end
 result=receipt
@@ -5743,7 +5826,9 @@ for i=1,#jobs do moved=moved+(result[i] or 0) end
 if policy.surplus then
 for i,x in ipairs(jobs) do
 local k=x[6];policy.surplus[k]=(policy.surplus[k] or 0)+(result[i] or 0)
-if policy.moved then policy.moved[x[2]]=(policy.moved[x[2]] or 0)+(result[i] or 0) end
+if policy.moved and result.unknown and result.unknown[i] then
+policy.uncertain=policy.uncertain or {};policy.uncertain[x[2]]=true
+end
 end
 end
 if policy.cleanup and (#dests<=1 or retry) then
@@ -5808,17 +5893,35 @@ if not source[s] or x.untilTime<=os.clock() then policy.refused[s]=nil end
 end
 P.refusedSlots[n]=next(policy.refused) and policy.refused or nil
 if ok then return count,policy.surplus end
+if slots and policy.uncertain then
+local fresh,live=pcall(pc,n,"list")
+if fresh and type(live)=="table" then
+for slot in pairs(policy.uncertain) do
+local before=items[slot]
+local left=P.same(before,live[slot]) and live[slot].count or 0
+slots[slot]=math.max(slots[slot] or 0,math.min(source[slot].count,before.count-left))
+end
+end
+end
 lg("Output return from "..n.." deferred: "..tostring(count))
 return 0
 end
 function P.surplus(m,frame,j,o,force)
 local n=m.v[2]
 if not n or not next(frame[2]) then return 0 end
-local inputs=extras.outputOnly[n] and {} or m.byName
+local chance=j and m.r[13]
+local inputs=(extras.outputOnly[n] or chance) and {} or m.byName
 local skip,needed={},{}
 local extra=false
 for slot,x in pairs(frame[2]) do
 if keep(m.r,m.v,n,slot) then skip[slot]=true
+elseif chance and n==m.v[1] and m.byName[x.name] then
+if P.feedSlot(m.r,m.placed,x.name,slot) then skip[slot]=true
+else
+local delta=P.delta(m.base[2][slot],x)
+needed[slot]=x.count-delta
+if delta>0 then extra=true end
+end
 elseif not inputs[x.name] then extra=true end
 end
 if not extra then return 0 end
