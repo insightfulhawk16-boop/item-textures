@@ -746,7 +746,11 @@ print("Registered "..p.name..". Run scan "..p.name);return
 end
 if c=="craft" or c=="scan" then
 ticket=api.id();p.ticket=ticket
-local started=call("scan.begin",p)
+local started,problem=api.call("scan.begin",p)
+if not started then
+if type(problem)=="table" and problem[1]~="timeout" then ticket=nil end
+error(failure(problem),0)
+end
 if started.machine then print("Testing "..started.machine) end
 if p.registration then print("Registered machine: "..p.registration) end
 if started.selectors then print("Recipe selectors: "..table.concat(started.selectors,", ")) end
