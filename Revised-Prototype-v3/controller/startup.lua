@@ -1042,6 +1042,7 @@ h[x][2]=h[x][2]+a;h[x][3]=h[x][3]+a
 end
 for _,v in ipairs(j) do for _,w in ipairs(v[17]) do
 local l=t[w[1]];local k,a=l[1],l[3];w[4]={}
+if a>0 then
 if fl(k) then
 local key=k..(dep[w[1]] and "\0both" or "\0out")
 local f=by[key];if not f then f={key=k,both=not not dep[w[1]],need=0,outputs={}};by[key]=f;fluids[#fluids+1]=f end
@@ -1075,6 +1076,7 @@ if a==0 then break end
 end
 end;if a==0 then break end end
 if a>0 then return false,{"storage_capacity",k,a} end
+end
 end
 end end
 local tanks,needed={},0
@@ -1419,9 +1421,17 @@ function P.admitted(q,o,ss)
 local t=P.tickets[q[1]]
 if not t then return end
 for _,j in ipairs(o[2]) do if j.carry then
+P.awaiting[j.carry.name]=P.awaiting[j.carry.name] or {}
 P.awaiting[j.carry.name][q[1]]=j.carry.batches
 end end
-if t.goal then return end
+local changed=false
+for _,n in ipairs(q.emptyPorts or {}) do
+P.releaseWaiting(q[1],n)
+t.ports[n]=nil;changed=true
+if not P.awaiting[n] and not lk[n] then P.untrack(n) end
+end
+q.emptyPorts=nil
+if t.goal then if changed then P.saveRequests() end;return end
 local totals=P.totals(ss)
 local have=totals[t.item] or 0
 for _,other in pairs(P.tickets) do
@@ -1434,7 +1444,7 @@ local lot=o[1][x[1]]
 if lot[5]==0 then t.before[lot[1]]=totals[lot[1]] end
 end
 end end
-if t.grid then P.saveRequests() end
+P.saveRequests()
 end
 function P.reconnecting(name)
 for n in pairs(P.awaiting) do
@@ -1449,31 +1459,60 @@ owners[id]=nil
 if not next(owners) then P.awaiting[port]=nil end
 end
 end
-function P.assigned(o,j)
-local id=o[17][1];local t=P.tickets[id]
-if not t or not j.provider then return end
-local n=j.activePort
-P.releaseWaiting(id,n)
-local item=o[1][j[2]][1]
-if j.provider.prior then
-t.goal=t.goal+(j.provider.prior[t.item] or 0)
-j.provider.prior=nil
-end
-local previous=t.ports[n]
-if previous and previous.item==item and previous.recipe==j[1][11] then return end
-local port={item=item,recipe=j[1][11]}
-t.ports[n]=port
-local m=j.provider
-for i=1,4 do for s,x in pairs(m.base[i]) do
-local key=i<=2 and x.name or "~"..s
-if (i%2==1 and m.byName[key]) or (i%2==0 and key==item) then
-local k=tostring(i)
-port.floor=port.floor or {}
-port.floor[k]=port.floor[k] or {}
-port.floor[k][tostring(s)]=i<=2 and {name=x.name,count=x.count,nbt=x.nbt} or x
+-- Recovery checkpoints contain only acknowledged transfers, not planned moves.
+function P.portFloor(m,item)
+local floor={}
+local products={ [item]=true }
+for _,x in ipairs(m.r[8] or {}) do products[x[1]]=true end
+for i=1,4 do for slot,x in pairs(m.base[i]) do
+local key=i<=2 and x.name or "~"..slot
+if (i%2==1 and m.byName[key]) or (i%2==0 and products[key]) then
+local k=tostring(i);floor[k]=floor[k] or {}
+floor[k][tostring(slot)]=i<=2 and {name=x.name,count=x.count,nbt=x.nbt} or x
 end
 end end
+return floor
+end
+function P.checkpoint(o,j)
+local t=P.tickets[o[17][1]]
+local port=t and t.ports[j.activePort]
+local m=j.provider
+if not port or not m or not port.progress or port.shared or m.head or m.tail then return end
+local progress=port.progress
+for _,row in ipairs(m.order) do progress.sent[row.key]=row.sent end
+for i,w in ipairs(j[17]) do
+local remaining=0;for _,p in ipairs(w[4]) do remaining=remaining+p[3] end
+progress.collected[tostring(i)]=(w.credit or 0)+o[1][w[1]][3]-remaining
+end
+port.floor=P.portFloor(m,port.item)
 P.saveRequests()
+end
+function P.assigned(o,j)
+local id=o[17][1];local t=P.tickets[id]
+local m=j.provider
+if not m then return end
+local n=j.activePort
+-- Two jobs can pipeline through one machine. Their physical inventory cannot
+-- safely be attributed to one checkpoint; retain legacy recovery for both.
+if m.head then
+local parent=m.head.provider
+local lead=P.tickets[parent.owner]
+if lead and lead.ports[n] then lead.ports[n].shared=true;lead.ports[n].progress=nil end
+if not t then if lead then P.saveRequests() end;return end
+end
+if not t then return end
+P.releaseWaiting(id,n)
+local item=o[1][j[2]][1]
+if m.prior then
+-- Surplus moved into stock before this job was fed is not this order's output.
+t.goal=t.goal+(m.prior[t.item] or 0)
+m.prior=nil
+end
+local port={item=item,recipe=j[1][11],floor=P.portFloor(m,item)}
+if m.head then port.shared=true
+else port.progress={batches=j[12],sent={},collected={}} end
+t.ports[n]=port
+if port.progress then P.checkpoint(o,j) else P.saveRequests() end
 end
 function P.forget(id)
 local t=P.tickets[id]
@@ -1519,10 +1558,74 @@ end
 for _,x in ipairs(r[4]) do amounts["~"..x[1]]=x[2];slots["~"..x[1]]=0 end
 return amounts,slots
 end
+-- Legacy tickets do not record output receipts. Return visible products to
+-- ordinary storage before replanning instead of inventing another full batch.
+-- Never touch a shared/locked/quarantined machine or a protected/input slot.
+function P.reconcileLegacy(q)
+local ticket=P.tickets[q[1]]
+if not ticket then return true end
+for n,info in pairs(ticket.ports) do
+local v=P.active[n];local owners=P.awaiting[n]
+if v and owners and owners[q[1]] and not info.progress then
+local exclusive=true
+for id in pairs(owners) do if id~=q[1] then exclusive=false;break end end
+for _,port in ipairs(v) do if port and (lk[port] or P.scanLocks[port] or qt[port]) then exclusive=false;break end end
+if exclusive then
+local r
+for _,pattern in ipairs(P.choices(db[info.item] or {},info.item)) do if pattern[11]==info.recipe then r=pattern;break end end
+if not r then return false,{"recipe_missing",info.item} end
+local ok,frame=pcall(P.read,v)
+if not ok then return false,{"offline",n} end
+local inputs=P.ratios(r)
+local products={[info.item]=true};for _,x in ipairs(r[8] or {}) do products[x[1]]=true end
+local function itemRows(data)
+local result={}
+for slot,x in pairs(data[2]) do
+if products[x.name] and not (v[1]==v[2] and inputs[x.name]) and not keep(r,v,v[2],slot) then result[slot]=x end
+end
+return result
+end
+local function fluidRows(data)
+local result={}
+for name,count in pairs(data[4]) do if count>0 and products["~"..name] and not (v[3]==v[4] and inputs["~"..name]) then result[name]=count end end
+return result
+end
+local items,fluids=itemRows(frame),fluidRows(frame)
+if next(items) then P.returnItems(v[2],items,{}, {},nil,true) end
+if next(fluids) then extras.importFluids(v[4],{source=fluids,mode="blacklist",cleanup=true,refused={}}) end
+if next(items) or next(fluids) then
+local good,after=pcall(P.read,v)
+if not good then return false,{"offline",n} end
+local left=itemRows(after);local slot,x=next(left)
+if slot then return false,{"storage_capacity",x.name,x.count} end
+local name,count=next(fluidRows(after))
+if name then return false,{"fluid_storage_capacity","~"..name,count} end
+-- The successful read proves that the old product floor no longer exists.
+-- Do not retain it if a machine produces again before the next plan read.
+for i,values in pairs(info.floor or {}) do
+local index=tonumber(i)
+for slot,x in pairs(values) do
+local key=index<=2 and tonumber(slot) or slot
+local current=after[index][key]
+if index<=2 then
+if not P.same(x,current) then values[slot]=nil
+elseif current.count<x.count then values[slot]={name=x.name,count=current.count,nbt=x.nbt} end
+elseif (current or 0)<x then values[slot]=current or 0 end
+end
+end
+P.saveRequests()
+lg("Recovered visible outputs to storage for "..q[1].." on "..n)
+end
+end
+end
+end
+return true
+end
 function P.readRunning(q,ss,remaining)
 local ticket=P.tickets[q[1]]
 local result,totals={},P.totals(ss)
 local assigned=0
+q.emptyPorts={}
 local function only(t) local first=next(t);return first and not next(t,first) end
 for n,info in pairs(ticket.ports) do
 local v=P.active[n]
@@ -1538,7 +1641,7 @@ local per,slots=P.ratios(r)
 local base={{},{},{},{}}
 for i,values in pairs(info.floor or {}) do
 local index=tonumber(i)
-for s,x in pairs(values) do base[index][index<=2 and tonumber(s) or s]=x end
+for s,x in pairs(values) do base[index][index<=2 and tonumber(s) or s]=index<=2 and {name=x.name,count=x.count,nbt=x.nbt} or x end
 end
 P.lower(base,frame)
 local sent,visible={},{}
@@ -1553,8 +1656,43 @@ end
 if fl(k) then output=(frame[4][k:sub(2)] or 0)-(base[4][k:sub(2)] or 0) end
 local unit=r[2]
 for _,x in ipairs(r[8] or {}) do if x[1]==k then unit=unit+x[2] end end
+local progress=info.progress
+local credit,sets
+if type(progress)=="table" and pos(progress.batches) and type(progress.sent)=="table" and type(progress.collected)=="table"
+and only(P.awaiting[n]) and not lk[n] then
+-- A partially collected batch still has its original input ratio, but only
+-- the uncollected output quantity is reserved in the resumed plan.
+credit={};local units,seen,received={},{},{}
+local products={{k,r[2],r[5]}}
+for _,x in ipairs(r[8] or {}) do products[#products+1]=x end
+for i,x in ipairs(products) do
+local amount=tonumber(progress.collected[tostring(i)]) or 0
+credit[i]=math.max(0,math.min(progress.batches*x[2],amount))
+units[x[1]]=(units[x[1]] or 0)+x[2]
+received[x[1]]=(received[x[1]] or 0)+credit[i]
+end
+for slot,x in pairs(frame[2]) do
+if units[x.name] and not (v[1]==v[2] and per[x.name]) and not keep(r,v,v[2],slot) then
+seen[x.name]=(seen[x.name] or 0)+P.delta(base[2][slot],x)
+end
+end
+for name,a in pairs(frame[4]) do local key="~"..name
+if units[key] and not (v[3]==v[4] and per[key]) then seen[key]=math.max(0,a-(base[4][name] or 0)) end
+end
+local ready=0
+for key,a in pairs(units) do ready=math.max(ready,math.ceil(((received[key] or 0)+(seen[key] or 0))/a)) end
+sets=math.min(progress.batches,ready)
+for key,a in pairs(per) do
+sent[key]=math.min(progress.batches*a,math.max(0,tonumber(progress.sent[key]) or 0,ready*a+(visible[key] or 0)))
+sets=math.max(sets,math.ceil(sent[key]/a))
+end
+-- No output remains if all credited product rows are complete.
+local outstanding=false
+for i,x in ipairs(products) do if sets*x[2]>credit[i] then outstanding=true;break end end
+if not outstanding then sets=0 end
+else
 local ready=math.ceil(output/unit)
-local sets=ready
+sets=ready
 for key,a in pairs(per) do
 sent[key]=ready*a+(visible[key] or 0)
 sets=math.max(sets,math.ceil(sent[key]/a))
@@ -1591,12 +1729,12 @@ end
 end
 sets=math.min(sets,limit);assigned=assigned+sets
 end
+end
 if sets>0 then
 for key,a in pairs(per) do sent[key]=math.min(sets*a,sent[key]) end
-result[#result+1]={name=n,ports=v,base=base,key=k,r=r,per=per,slots=slots,sent=sent,batches=sets}
+result[#result+1]={name=n,ports=v,base=base,key=k,r=r,per=per,slots=slots,sent=sent,batches=sets,credit=credit}
 else
-P.releaseWaiting(q[1],n)
-if not P.awaiting[n] and not lk[n] then P.untrack(n) end
+q.emptyPorts[#q.emptyPorts+1]=n
 end
 end
 end
@@ -1615,9 +1753,10 @@ local job={r,#t+1,h,d,0,carry=c}
 job[12]=c.batches;job[25]=c.batches;job[17]={}
 j[#j+1]=job
 local function product(k,n,slot,limit)
-local a=n*c.batches
+local credited=c.credit and c.credit[#job[17]+1] or 0
+local a=math.max(0,n*c.batches-credited)
 t[#t+1]={k,a,a,{},#j,running=true}
-job[17][#job[17]+1]={#t,slot,limit}
+job[17][#job[17]+1]={#t,slot,limit,unit=n,credit=credited}
 end
 product(c.key,r[2],r[5],r[6])
 for _,x in ipairs(r[8] or {}) do product(x[1],x[2],x[3],x[4]) end
@@ -1673,7 +1812,7 @@ v.carry=j[ids[1]].carry
 nj[#nj+1]=v
 for i,w in ipairs(j[ids[1]][17]) do
 local k=t[w[1]][1];local a=t[w[1]][3]/j[ids[1]][12]*bc
-nt[#nt+1]={k,a,a,{},#nj};v[17][i]={#nt,w[2],w[3]}
+nt[#nt+1]={k,a,a,{},#nj};v[17][i]={#nt,w[2],w[3],unit=w.unit,credit=w.credit}
 outs[i]=outs[i] or {};outs[i][#outs[i]+1]={#nt,a}
 end
 end
@@ -2564,15 +2703,17 @@ end
 return copy
 end
 function P.lower(base,now)
+local changed=false
 for i=1,4 do
 for k,b in pairs(base[i]) do
 local x=now[i][k]
 if i<=2 then
-if not P.same(b,x) then base[i][k]=nil
-elseif x.count<b.count then b.count=x.count end
-elseif (x or 0)<b then base[i][k]=x or 0 end
+if not P.same(b,x) then base[i][k]=nil;changed=true
+elseif x.count<b.count then b.count=x.count;changed=true end
+elseif (x or 0)<b then base[i][k]=x or 0;changed=true end
 end
 end
+return changed
 end
 function P.bind(m,t,preview)
 if #m.pendingLots==0 then return end
@@ -3524,7 +3665,7 @@ for _,w in ipairs(j[17]) do
 local lot,preferred=o[1][w[1]],w[2]
 local key,remaining=lot[1],0
 for _,p in ipairs(w[4]) do remaining=remaining+p[3] end
-local allowed=fed*(lot[3]/j[12])-(lot[3]-remaining)
+local allowed=fed*(w.unit or lot[3]/j[12])-(w.credit or 0)-(lot[3]-remaining)
 if allowed>0 then
 local function collect(slot,amount,item)
 local id=ky("output",slot,key)
@@ -3655,7 +3796,7 @@ error(ready,0)
 end
 if not ready then return false end
 if not m.returnOnly then m.readError=nil end
-P.lower(m.returnOnly and {{},m.base[2],{},m.base[4]} or m.base,data)
+if P.lower(m.returnOnly and {{},m.base[2],{},m.base[4]} or m.base,data) then P.checkpoint(o,j) end
 local frame=P.copy(data)
 frame.size,frame.limit,frame.tank,frame.valid=data.size,data.limit,data.tank,data.valid
 m.frame=frame
@@ -3666,7 +3807,7 @@ m.refusedOutput=nil
 end
 local frame=m.frame;m.frame=nil
 if P.surplus(m,frame,j,o)>0 and not m.returnOnly then
-frame=P.read(m.v);P.lower(m.base,frame)
+frame=P.read(m.v);if P.lower(m.base,frame) then P.checkpoint(o,j) end
 end
 if P.complete(j) then P.handoff(j);return true end
 if o[14] or j.stop then o[10]=o[14] or {"cancelled"};return false end
@@ -3795,6 +3936,7 @@ end
 local phase,result=j[14],j[18]
 if phase=="i" then
 P.inputReceipt(j,result,nt)
+P.checkpoint(o,j)
 elseif phase=="o" then
 local short={}
 j.provider.refusedOutput=nil
@@ -3823,6 +3965,7 @@ p.backoff=math.min(30000,(p.backoff or 1000)*2);p.nextCheck=nt+p.backoff
 extras.redirectItem(o,entry[1],p,entry[2])
 end
 end end
+P.checkpoint(o,j)
 elseif phase=="b" then
 for _,x in ipairs(j[15]) do rv(x[6],x[7],-x[5]) end
 for _,w in ipairs(j[17]) do local l=o[1][w[1]]
@@ -3918,7 +4061,7 @@ for _,w in ipairs(j[17]) do
 local lot=o[1][w[1]]
 local left=0
 for _,p in ipairs(w[4]) do left=left+p[3] end
-local owed=left-(j[12]-fed)*(lot[3]/j[12])
+local owed=fed*(w.unit or lot[3]/j[12])-(w.credit or 0)-(lot[3]-left)
 if owed>0 then need[lot[1]]=(need[lot[1]] or 0)+owed end
 end
 if next(need) then return "output",need end
@@ -3994,7 +4137,7 @@ local completed,consistent=nil,not m.uncertain
 for _,w in ipairs(j[17]) do
 local total=o[1][w[1]][3];local got=total
 for _,p in ipairs(w[4]) do got=got-p[3] end
-local count=got/(total/j[12])
+local count=(got+(w.credit or 0))/(w.unit or total/j[12])
 if count%1~=0 or completed and completed~=count then consistent=false end
 completed=math.max(completed or 0,math.ceil(count))
 end
@@ -4261,6 +4404,10 @@ if v.retry and os.epoch("utc")<v.retry then cq[#cq+1]=v
 else
 pl=true;local ok,o,e=pcall(function()
 if not view.ss or v[8] or v.restart then rg();rf();view={} end
+if v.restart then
+local reconciled,reason=P.reconcileLegacy(v)
+if not reconciled then return nil,reason end
+end
 if v[9] then
 if fresh and fresh.id==id and fresh.revision==ioState.revision then view.seed=fresh.data end
 return extras.exportOrder(v,view)
@@ -5140,10 +5287,11 @@ end
 end
 end
 end
-if P.awaiting[j.activePort] then
+if P.awaiting[j.activePort] or j.carry then
 for _,w in ipairs(j[17]) do
 local k=o[1][w[1]][1]
-for s,x in pairs(frame[2]) do if x.name==k then skip[s]=true end end
+local left=0;for _,p in ipairs(w[4]) do left=left+p[3] end
+if left>0 then for s,x in pairs(frame[2]) do if x.name==k then skip[s]=true end end end
 end
 end
 end
@@ -6393,7 +6541,8 @@ local ok,er=pcall(function()
 local i,blocked=1,{}
 while not o[14] and not exp(o[15]) and i<=#o[4] do
 local d=o[4][i];local j=o[2][d]
-local blockedSizes=blocked[j[1]]
+local blockKey=j.carry and j or j[1]
+local blockedSizes=blocked[blockKey]
 if not (blockedSizes and blockedSizes[j[12]]) then
 for _,v in ipairs(available(j[1])) do
 local snapshot=not v[5] and snapshots[P.id(v)] or nil
@@ -6405,7 +6554,7 @@ o[7][d]=true;start(o,j,j.provider.head[6])
 end
 if j[5]==1 then table.remove(o[4],i)
 else
-if not blockedSizes then blockedSizes={};blocked[j[1]]=blockedSizes end
+if not blockedSizes then blockedSizes={};blocked[blockKey]=blockedSizes end
 blockedSizes[j[12]]=true;i=i+1
 end
 end
