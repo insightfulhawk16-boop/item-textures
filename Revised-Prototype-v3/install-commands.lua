@@ -232,7 +232,7 @@ local function parse(c,a)
   assert(n==2 or n==3,"Expected ID, count and optional autoRequest")
   a[2]=integer(a[2]);if a[3] then a[3]=boolean(a[3]) end
  elseif c=="peripheral" then
-  assert(n==3 and a[1]=="set" and (a[2]=="TBOX" or a[2]=="fluidTBOX" or a[2]=="crafter" or a[2]=="buffer"),"Invalid peripheral role")
+  return a
  elseif not rules[c] then error("Unknown command",0)
  elseif a[1]=="delete" and n==2 then a[2]=integer(a[2])
  elseif (a[1]=="list" or a[1]=="reset") and n==1 then return a
@@ -336,6 +336,166 @@ local function display(lines)
  local show=textutils.pagedPrint or print
  show(table.concat(lines,"\n"))
 end
+-- Peripheral configuration commands use the controller's network API.
+local peripheralHelp = [[peripheral list [item|fluid|disk|capacity|machines|offline|search]
+peripheral connected [search]
+peripheral config
+peripheral get <kind> <name>
+peripheral add <item|fluid|disk> <name>
+peripheral delete <kind> <name>
+peripheral delete <storage-name> (if unambiguous)
+peripheral enable|disable <item|fluid|disk> <name>
+peripheral set TBOX|fluidTBOX|buffer <name>
+peripheral set capacity <name> <mB>
+peripheral mode <item|fluid> <name> <both|input|export>
+peripheral priority <item|fluid> <name> <integer>
+peripheral partition <item|fluid> <name> [resource-id ...|clear]
+peripheral role <name> <storage|machine|tbox>
+peripheral machine add <key> <item-in> <item-out> <fluid-in> <fluid-out>
+peripheral machine delete <key> <index>
+Use false for unused machine ports. Use exact full peripheral IDs.
+Kinds: item, fluid, disk, capacity, machines, keep, stack.]]
+local function peripheralCommand(p,call)
+ local aliases={item="itemContainers",fluid="fluidContainers",disk="diskDrives",capacity="cap",machine="machines",machines="machines",keep="keep",stack="stack",itemContainers="itemContainers",fluidContainers="fluidContainers",diskDrives="diskDrives",cap="cap"}
+ local short={itemContainers="item",fluidContainers="fluid",diskDrives="disk",cap="capacity"}
+ local function section(s) return assert(aliases[s],"Unknown configuration kind: "..tostring(s)) end
+ local function key(s,n) assert(type(n)=="string" and n~="","Expected exact peripheral ID");return s.."/"..n end
+ local function storage(s) return s=="itemContainers" or s=="fluidContainers" end
+ local function toggle(s) return storage(s) or s=="diskDrives" end
+ local function json(v) return textutils.serialiseJSON(v) end
+ local function safe(row) assert(not row.busy and not row.reserved,"Peripheral is busy or reserved: "..row.name) end
+ local function enabled(v) return v==true or type(v)=="table" and v.enabled~=false end
+ local function signed(s)
+  local v=tonumber(s);assert(v and v%1==0 and math.abs(v)<=2147483647,"Invalid priority");return v
+ end
+ local function rowText(row)
+  local state=row.online==nil and "" or (row.online and " [online]" or " [offline]")
+  if toggle(row.section) then state=state..(enabled(row.value) and " [enabled]" or " [disabled]") end
+  if row.reserved then state=state.." [reserved]" end
+  if row.busy then state=state.." [busy]" end
+  return (short[row.section] or row.section).." | "..row.name..state.." | "..json(row.value)
+ end
+ local function configRow(s,n) return call("network.get",key(s,n)) end
+ local function live(n)
+  for _,r in ipairs(call("network.peripherals")) do if r.id==n then return r end end
+  error("Not connected to controller: "..n,0)
+ end
+ local function checkStorage(s,n)
+  local r=live(n)
+  assert(not r.busy and not r.reserved and not r.quarantined,"Peripheral is busy, reserved or quarantined: "..n)
+  if storage(s) then
+   assert(s=="itemContainers" and r.itemSupport or s=="fluidContainers" and r.fluidSupport,"Wrong peripheral type: "..n)
+   assert(not r.fixedRole and not r.excluded and not r.importing and not r.exporting,"Peripheral already has another role: "..n)
+   for _,g in pairs(call("network.config").machines or {}) do for _,ports in ipairs(g) do for _,port in ipairs(ports) do
+    assert(port~=n,"Peripheral is assigned to a machine: "..n)
+   end end end
+  else
+   local disk=false;for _,t in ipairs(r.types or {}) do if t=="drive" then disk=true end end
+   assert(disk,"Expected a disk drive: "..n)
+  end
+ end
+ local action=p[1] or "list"
+ if action=="config" then assert(#p==1,"Too many arguments");display({json(call("network.config"))});return end
+ if action=="list" then
+  assert(#p<=2,"Expected optional kind, offline or search")
+  local filter=(p[2] or ""):lower();local exact=aliases[p[2]];local lines={}
+  for _,r in ipairs(call("network.list")) do
+   if (exact and r.section==exact) or (not exact and (filter=="offline" and r.online==false or filter~="offline" and (filter=="" and r.section~="autoSeen" or filter~="" and (r.name:lower():find(filter,1,true) or r.section:lower():find(filter,1,true))))) then
+    lines[#lines+1]=rowText(r)
+   end
+  end
+  display(#lines>0 and lines or {"No matching configuration entries."});return
+ end
+ if action=="connected" then
+  assert(#p<=2,"Expected optional search");local lines={};local q=(p[2] or ""):lower()
+  for _,r in ipairs(call("network.peripherals")) do
+   if r.id:lower():find(q,1,true) or r.name:lower():find(q,1,true) then
+    local flags={};if r.itemSupport then flags[#flags+1]="item" end;if r.fluidSupport then flags[#flags+1]="fluid" end
+    if r.storage then flags[#flags+1]="storage" end;if r.fixedRole then flags[#flags+1]=r.fixedRole end
+    if r.busy then flags[#flags+1]="busy" end;if r.reserved then flags[#flags+1]="reserved" end;if r.quarantined then flags[#flags+1]="quarantined" end
+    lines[#lines+1]=r.id.." | "..table.concat(flags,", ")..(r.name~=r.id and " | "..r.name or "")
+   end
+  end
+  display(#lines>0 and lines or {"No matching connected peripherals."});return
+ end
+ if action=="role" then
+  assert(#p==3 and (p[3]=="storage" or p[3]=="machine" or p[3]=="tbox"),"Expected name and storage, machine or tbox")
+  if p[3]=="storage" then
+   local r=live(p[2]);if r.itemSupport then checkStorage("itemContainers",p[2]) end;if r.fluidSupport then checkStorage("fluidContainers",p[2]) end
+  end
+  local r=call("network.role",p[2],p[3]);print(r.id.." role: "..r.role);return
+ end
+ if action=="set" and (p[2]=="TBOX" or p[2]=="fluidTBOX" or p[2]=="buffer" or p[2]=="crafter") then
+  assert(#p==3,"Expected role and name");local r=call("command","peripheral",p);print(r.role.." set to "..r.name);if r.relay then print("Relay "..r.relay) end;return
+ end
+ if action=="machine" then
+  local op,n=p[2],p[3];assert(n and n~="","Expected machine key")
+  local cfg=call("network.config");local old=(cfg.machines or {})[n];local groups=old or {}
+  if op=="add" then
+   assert(#p==7,"Expected four ports; use false for unused ports")
+   local ports,any={},false
+   for i=1,4 do
+    local port=p[i+3];ports[i]=port~="false" and port or false
+    if ports[i] then
+     any=true;local r=live(port)
+     assert(not r.storage and not r.fixedRole and not r.excluded and not r.importing and not r.exporting and not r.busy and not r.reserved and not r.quarantined,"Unavailable machine port: "..port)
+     assert(i<=2 and r.itemSupport or i>2 and r.fluidSupport,"Wrong port type: "..port)
+    end
+   end
+   assert(any,"Select at least one port")
+   for _,g in ipairs(groups) do local same=true;for i=1,4 do if g[i]~=ports[i] then same=false end end;assert(not same,"Machine mapping already exists") end
+   groups[#groups+1]=ports;call(old and "network.set" or "network.add",key("machines",n),groups);print("Added machine mapping #"..#groups.." for "..n);return
+  elseif op=="delete" then
+   assert(#p==4 and old,"Expected configured machine key and mapping index")
+   local i=integer(p[4]);assert(groups[i],"Unknown mapping index");table.remove(groups,i)
+   if #groups==0 then call("network.delete",key("machines",n)) else call("network.set",key("machines",n),groups) end
+   print("Deleted machine mapping #"..i.." for "..n);return
+  else error("Expected machine add or machine delete",0) end
+ end
+ if action=="delete" and #p==2 then
+  local found={};local cfg=call("network.config")
+  for _,s in ipairs({"itemContainers","fluidContainers"}) do if (cfg[s] or {})[p[2]]~=nil then found[#found+1]=s end end
+  assert(#found==1,"Specify item or fluid explicitly (no unique storage registration)")
+  p={"delete",found[1],p[2]}
+ end
+ local s,n=section(p[2]),p[3];local id=key(s,n)
+ if action=="get" then assert(#p==3,"Expected kind and name");display({rowText(configRow(s,n))});return end
+ if action=="delete" or action=="remove" then
+  assert(#p==3,"Expected kind and name");assert(s~="machines","Use peripheral machine delete <key> <index>")
+  safe(configRow(s,n));call("network.delete",id);print("Removed "..id);return
+ end
+ if action=="add" or action=="enable" or action=="disable" then
+  assert(#p==3 and toggle(s),"Expected item, fluid or disk and name")
+  local v=true
+  if action~="add" then local row=configRow(s,n);safe(row);v=row.value end
+  if action~="disable" then checkStorage(s,n) end
+  if type(v)=="table" then v.enabled=action~="disable" else v=action~="disable" end
+  local row=call(action=="add" and "network.add" or "network.set",id,v);print(rowText(row));return
+ end
+ if action=="set" then
+  assert(#p==4 and s=="cap","Use set capacity <name> <mB> or set TBOX/fluidTBOX/buffer <name>")
+  local r=live(n);assert(r.fluidSupport,"Expected a fluid tank");assert(not r.busy and not r.reserved,"Peripheral is busy or reserved")
+  print(rowText(call("network.set",id,integer(p[4]))));return
+ end
+ if action=="mode" or action=="priority" or action=="partition" then
+  assert(storage(s),"Expected item or fluid storage")
+  local row=configRow(s,n);safe(row);assert(enabled(row.value),"Storage is disabled; enable it first")
+  local kind=s=="itemContainers" and "item" or "fluid"
+  local current=call("network.partition",n);local v=assert(current[kind],"Storage policy unavailable")
+  if action=="partition" and #p==3 then display({json(v.partition)});return end
+  if action=="mode" then assert(#p==4 and (p[4]=="both" or p[4]=="input" or p[4]=="export"),"Expected both, input or export");v.mode=p[4]
+  elseif action=="priority" then assert(#p==4,"Expected integer priority");v.priority=signed(p[4])
+  else
+   assert(#p>=4,"Expected resource IDs or clear");v.partition={};local seen={}
+   if not (#p==4 and p[4]=="clear") then for i=4,#p do
+    local k=p[i];assert(k:match("^[%w_.%-]+:[%w_./%-]+$") and not seen[k],"Use unique full resource IDs without ~: "..k);seen[k]=true;v.partition[#v.partition+1]=k
+   end end
+  end
+  local result=call("network.partition",n,{[kind]=v});print(kind.." | "..n.." | "..json(result[kind]));return
+ end
+ error("Unknown peripheral action: "..action,0)
+end
+
 local function recipeCommand(p,api,call)
  local action,key=p[1],p[2]
  local path="/recipe-ids.json"
@@ -466,6 +626,7 @@ end
 return function(c,...)
  if c=="recipes" then c="recipe" end
  local a={...}
+ if c=="peripheral" and (a[1]=="help" or a[1]=="--help" or a[1]=="set" and (a[2]=="help" or a[2]=="--help" or a[3]=="help" or a[3]=="--help")) then print(peripheralHelp);return true end
  if a[1]=="help" or a[1]=="--help" or c=="peripheral" and a[1]=="set" and (a[2]=="help" or a[2]=="--help" or a[3]=="help" or a[3]=="--help") then usage(c);return true end
  local ok,p=pcall(parse,c,a)
  if not ok then printError(tostring(p));usage(c);return false end
@@ -498,6 +659,7 @@ return function(c,...)
   return line
  end
  local success,why=pcall(function()
+  if c=="peripheral" then peripheralCommand(p,call);return end
   if c=="recipe" then recipeCommand(p,api,call);return end
   if c=="tasks" then tasksCommand(p,call);return end
   if c=="register" then
@@ -645,4 +807,4 @@ end end
 if backupDir then print("Previous commands backed up to "..backupDir) end
 for _,row in ipairs(needed) do writeChecked("/"..row.name,files[row.name]) end
 print("Commands installed. Run from /")
-print("Try tasks help, recipes help, register help or scan help.")
+print("Try peripheral help, tasks help, recipes help, register help or scan help.")
