@@ -208,7 +208,6 @@ for _,n in ipairs(peripheral.getNames()) do
 if not ix and n~=ex and (not endpointGroups or endpoints) and n:find(":",1,true) and nmf(n)==nmf(ex) and not ctx.st[n] and not isBox(n) and not ctx.qt[n] then
 local valid=true;local group
 if endpoints then
-
 local matches={}
 for _,candidate in ipairs(ctx.cf.machines[n] or {}) do
 local ok=true
@@ -265,7 +264,6 @@ ctx.db=d
 else ctx.cf=oc end
 ctx.op=false
 end
-
 local function scannerUI(ctx)
 local nm,isBox,tm,pj,allow,gr,fl,bk,ds,qs,rg,scan,scend,rid,vd,saveDB,rf=ctx.nm,ctx.isBox,ctx.tm,ctx.pj,ctx.allow,ctx.gr,ctx.fl,ctx.bk,ctx.ds,ctx.qs,ctx.rg,ctx.scan,ctx.scend,ctx.rid,ctx.vd,ctx.saveDB,ctx.rf
 local c=colors
@@ -480,7 +478,6 @@ fail(e)
 end
 end
 end
-
 local powered
 local function run(a)
 if a=="recover" then
@@ -871,8 +868,10 @@ local q=reads();extras.machineReads(q,v,nil,true);local d=q.run()
 return v[1] and d[v[1]].list or {},v[2] and d[v[2]].list or {},
 v[3] and d[v[3]].fluids or {},v[4] and d[v[4]].fluids or {}
 end
+extras.outputOnly={}
 function extras.protected(r,v,n,s)
 for _,x in ipairs((cf.keep or {})[n] or {}) do if x==s then return true end end
+if extras.outputOnly[n] then return false end
 for i=1,2 do if v[i]==n then for _,x in ipairs((r[9] or {})[i] or {}) do if x==s then return true end end end end
 return false
 end
@@ -1187,18 +1186,20 @@ local both=false
 for _,j in ipairs(o[2]) do for _,x in ipairs(j[3]) do if x[1]==w[1] then both=true end end end
 w.blocked=w.blocked or {}
 local old=ky(p[1],p[2],k);w.blocked[old]=true
+w.refusedStores=w.refusedStores or {};w.refusedStores[p[1]]=true
 local left=p[3];local replacement={}
 local q=reads()
 for _,n in ipairs(it) do if allow(n,k,true,both) then q.inventory(n) end end
 local data=q.run(true)
 local targets={}
-for _,n in ipairs(it) do if n~=p[1] then targets[#targets+1]=n end end
-targets[#targets+1]=p[1]
+for _,n in ipairs(it) do if not w.refusedStores[n] then targets[#targets+1]=n end end
+for _,n in ipairs(it) do if w.refusedStores[n] then targets[#targets+1]=n end end
 for _,n in ipairs(targets) do if data[n] and data[n].list and data[n].size then
 local list=data[n].list
 for slot=1,data[n].size do
 local key=ky(n,slot,k);local actual=list[slot]
-if not w.blocked[key] and not rs[key] and (not actual or actual.name==k and not actual.nbt) then
+if not w.blocked[key] and not rs[key] and not extras.depotSlots[key] and not extras.protected({}, {}, n,slot)
+and (not actual or actual.name==k and not actual.nbt) then
 local lim=math.min(w[3] or (cf.stack or {})[k] or 1,q.limit(n,slot,1))
 local z=sp[key]
 if not z then
@@ -1284,8 +1285,10 @@ local c={items={},fluids={},protected={}}
 for i,port in ipairs(m.v) do if port==n then
 if i<=2 then
 c.inventory=true
+if not extras.outputOnly[n] then
 for _,s in ipairs(((m.r or {})[9] or {})[i] or {}) do c.protected[tostring(s)]=true end
 for s,x in pairs(m.base[i]) do c.items[tostring(s)]={x.name,x.count,x.nbt} end
+end
 else
 c.tank=true
 for k,a in pairs(m.base[i]) do c.fluids[k]=a end
@@ -1317,7 +1320,6 @@ return {"recovering",cf.buffer or "craft buffer",extras.gridIssue or reason or "
 end
 return {"machines",k,r[1],reason}
 end
-
 function P.isDepot(name)
 local base=name and name:gsub("_%d+$","")
 return base=="create:depot" or base=="depot"
@@ -1386,7 +1388,6 @@ return x<y
 end)
 return sorted
 end
-
 P.tickets={};P.awaiting={}
 function P.saveRequests()
 local name="requests.json"
@@ -1509,7 +1510,6 @@ if x.goal~=y.goal then return (x.goal or math.huge)<(y.goal or math.huge) end
 return a[1]<b[1]
 end)
 end
-
 function P.ratios(r)
 local amounts,slots={},{}
 for _,x in ipairs(r[3]) do
@@ -1705,8 +1705,6 @@ end
 end
 return nt,nj
 end
-
-
 local function planSummary(k,a,t,j)
 local map,rows={},{}
 local function row(n)
@@ -1729,10 +1727,6 @@ local route={};for key,n in pairs(selected) do route[#route+1]=key.."="..n end
 table.sort(route);sig[#sig+1]=route
 return {item=k,count=a,ready=true,rows=rows,token=textutils.serialiseJSON(sig),jobs=#j}
 end
-
-
-
-
 local function partialPlan(k,a,stock,detail)
 local have,made,by,active,undo={},{},{},{},{}
 local unitGroups={}
@@ -1803,8 +1797,6 @@ local function emit(name,amount) add(row(name),"craft",amount);add(made,name,amo
 emit(n,r[2]*batches);for _,v in ipairs(r[8] or {}) do emit(v[1],v[2]*batches) end
 return true
 end
-
-
 local function useStock(n,q,depth,strictOnly)
 if q<=0 or depth>=64 or not step() then return q end
 local choices=options(n);local eligible={}
@@ -1880,8 +1872,6 @@ end
 need(k,a,0,true)
 local rows={};for _,v in pairs(by) do if v.available>0 or v.craft>0 or v.missing>0 then rows[#rows+1]=v end end
 table.sort(rows,function(x,y)return x.name<y.name end)
-
-
 return {item=k,count=a,ready=false,rows=rows,detail=detail,diagnosticLimited=limited or unresolved.count>0}
 end
 local function plan(k,a,preview,expected,target,automatic,view)
@@ -2130,15 +2120,12 @@ if depth>=64 then er={"dependency_depth",k,a};return false end
 depth=depth+1
 pools[k]=pools[k] or P.choices(db[k],k)
 local choices=pools[k]
-
 local unavailable
 for _,r in ipairs(choices) do
 if attempt(k,a,s,b,r) then depth=depth-1;return true end
 if er and (er[1]=="quarantined" or not unavailable and er[1]=="busy") then unavailable=er end
 end
 local firstError=er and er[1]=="machines" and unavailable or er
-
-
 if #choices>1 then
 for _,r in ipairs(choices) do
 if not ac[r] and tries<=math.max(4096,(cf.limit or 4096)*4) then
@@ -2354,8 +2341,13 @@ mn[k][#mn[k]+1]=v
 end
 local function rf()
 extras.observe();mn={};P.rebuildPorts=true
-local ex={}
-for _,g in pairs(cf.machines or {}) do for _,v in ipairs(g) do for _,n in ipairs(v) do if n then ex[n]=true end end end end
+local ex,outputs={},{}
+for _,g in pairs(cf.machines or {}) do for _,v in ipairs(g) do
+for _,n in ipairs(v) do if n then ex[n]=true end end
+if v[1] then outputs[v[1]]=false end
+if v[2] and outputs[v[2]]==nil then outputs[v[2]]=true end
+end end
+extras.outputOnly=outputs
 for k,g in pairs(cf.machines or {}) do for _,v in ipairs(g) do add(k,v) end end
 for _,n in ipairs(peripheral.getNames()) do
 local k=n:gsub("_%d+$","")
@@ -2715,7 +2707,6 @@ end
 for _,g in ipairs(groups) do if g.left>0 then return false end end
 return true
 end
-
 local used,attempts,taken={},0,0
 local function place()
 local nextGroup,choices,score,need=nil,nil,nil,0
@@ -2852,7 +2843,6 @@ function P.offer(m,now)
 local fed=P.fed(m)
 if fed==m.batches then return end
 if not m.depot then return P.bestOffer(m,now,fed) end
-
 for s in pairs(now[1]) do if s~=1 then return end end
 local row,b,held=m.order[1],m.stage,now[1][1]
 local owned=row.sent
@@ -2913,7 +2903,6 @@ if not h or #h==0 then return false end
 m.goal=goal;m.first=h;m.base=P.copy(now);j.provider=m
 return true
 end
-
 local function clean(j,v,t,snapshot)
 local r,k=j[1],t[j[2]][1]
 for _,n in ipairs(v) do if n and (lk[n] or P.scanLocks[n] or qt[n] or not v[5] and ts[n]) then return false end end
@@ -2979,7 +2968,6 @@ for i in ipairs(back) do if returned[i]~=1 then clean=false end end
 for n in pairs(data) do if next(extras.gridList(n)) then clean=false end end
 return clean and not next(extras.gridList(buffer))
 end
-
 function extras.gridEnd(g,ok,why,clean)
 local j=g.j
 if j[10]~=nil then return end
@@ -3619,7 +3607,6 @@ if owner then owner[10]=owner[10] or {"execution","Previous order stopped on sha
 P.handoff(j)
 end
 end
-
 function P.drive(o,j,nt)
 local m=j.provider
 if m.head then if o[14] then o[10]=o[14] end;return false end
@@ -3635,14 +3622,29 @@ m.due=nt+P.interval();m.readError="Waiting for "..n;return false
 end
 return true
 end
-for i,n in ipairs(m.v) do if not online(n,i>2 and 0 or 1) then return false end end
-for _,src in ipairs(m.sources) do if src[5]>0 and not online(src[1],src[2]) then return false end end
-for _,w in ipairs(j[17]) do for _,p in ipairs(w[4]) do if p[3]>0 and not online(p[1],p[2]) then return false end end end
-if m.stage and not online(m.stage.n,m.stage.s) then return false end
+m.returnOnly=nil
+if not online(m.v[2],1) or not online(m.v[4],0) then return false end
+for _,w in ipairs(j[17]) do for _,p in ipairs(w[4]) do
+if p[3]>0 and not online(p[1],p[2]) then
+if p[2]==0 or nt<(p.nextCheck or 0) then return false end
+p.nextCheck=nt+math.max(1000,P.interval())
+if not extras.redirectItem(o,w,p,o[1][w[1]][1]) then return false end
+m.due=nt
+end
+end end
+local supply=online(m.v[1],1) and online(m.v[3],0) and (not m.stage or online(m.stage.n,m.stage.s))
+for _,src in ipairs(m.sources) do
+if src[5]>0 and not online(src[1],src[2]) then supply=false;break end
+end
+if not supply then
+if not extras.outputOnly[m.v[2]] then return false end
+m.returnOnly={false,m.v[2],false,m.v[4]}
+m.due=nt
+end
 end
 if not m.frame then
 if not j.read and nt<(m.due or 0) and not o[14] then return false end
-local ok,ready,data=pcall(extras.collect,j,function() return P.read(m.v) end)
+local ok,ready,data=pcall(extras.collect,j,function() return P.read(m.returnOnly or m.v) end)
 if not ok then
 if not o[14] and not j.stop then
 if m.readError~=tostring(ready) then lg("Machine observation: "..tostring(ready));m.readError=tostring(ready) end
@@ -3652,21 +3654,23 @@ end
 error(ready,0)
 end
 if not ready then return false end
-m.readError=nil
-P.lower(m.base,data)
+if not m.returnOnly then m.readError=nil end
+P.lower(m.returnOnly and {{},m.base[2],{},m.base[4]} or m.base,data)
 local frame=P.copy(data)
 frame.size,frame.limit,frame.tank,frame.valid=data.size,data.limit,data.tank,data.valid
 m.frame=frame
 m.due=os.epoch("utc")+P.interval()
 local h=P.outputs(o,j,frame)
 if #h>0 then send(o,j,"o",h);return false end
+m.refusedOutput=nil
 end
 local frame=m.frame;m.frame=nil
-if P.surplus(m,frame,j,o)>0 then
+if P.surplus(m,frame,j,o)>0 and not m.returnOnly then
 frame=P.read(m.v);P.lower(m.base,frame)
 end
 if P.complete(j) then P.handoff(j);return true end
 if o[14] or j.stop then o[10]=o[14] or {"cancelled"};return false end
+if m.returnOnly then return false end
 if P.fed(m)==j[12] then
 local nextJob=m.tail
 if not nextJob then m.open=frame
@@ -3793,6 +3797,7 @@ if phase=="i" then
 P.inputReceipt(j,result,nt)
 elseif phase=="o" then
 local short={}
+j.provider.refusedOutput=nil
 for i,x in ipairs(j[15]) do
 local w,p=x[7],x[8];local l=o[1][w[1]];local moved=result[i] or 0
 P.debit(j.provider,x,moved)
@@ -3806,17 +3811,16 @@ rv(l[1],q,moved)
 j[7]=nt;p.misses=0
 end
 if moved<x[5] and not stopping and not result.error then
+j.provider.refusedOutput={item=l[1],count=x[5]-moved,destination=p[1]}
 if moved==0 and not short[p] then short[p]={w,l[1]};p.misses=(p.misses or 0)+1 end
 end
 end
 for p,entry in pairs(short) do if p[3]>0 and p.misses>=3 then
 p.misses=0
 if fl(entry[2]) then extras.redirectFluid(o,entry[1],p,entry[2])
-elseif not p.redirected and nt>=(p.nextCheck or 0) then
+elseif nt>=(p.nextCheck or 0) then
 p.backoff=math.min(30000,(p.backoff or 1000)*2);p.nextCheck=nt+p.backoff
-if extras.redirectItem(o,entry[1],p,entry[2]) then
-for _,dest in ipairs(entry[1][4]) do dest.redirected=true end
-end
+extras.redirectItem(o,entry[1],p,entry[2])
 end
 end end
 elseif phase=="b" then
@@ -3901,7 +3905,41 @@ end
 if not o[14] and not o[10] and not next(o[7]) and o[16] then h.awaiting=o[16] end
 return h
 end
-local function task(v,o,s,e,nt)
+function P.activity(o,j)
+local m=j.provider
+if j.stop or o[14] or o[10] then return "cancelling" end
+if not m then return "crafting" end
+if m.readError then return "blocked" end
+if j[9] then return j[14]=="o" and "collecting" or "supplying" end
+if m.head then return "behind",m.head.provider and m.head.provider.owner end
+if m.refusedOutput then return "retry",m.refusedOutput end
+local fed,need=P.fed(m),{}
+for _,w in ipairs(j[17]) do
+local lot=o[1][w[1]]
+local left=0
+for _,p in ipairs(w[4]) do left=left+p[3] end
+local owed=left-(j[12]-fed)*(lot[3]/j[12])
+if owed>0 then need[lot[1]]=(need[lot[1]] or 0)+owed end
+end
+if next(need) then return "output",need end
+for _,row in ipairs(m.order) do
+local missing=(fed+1)*row.per-row.sent
+if missing>0 and fed<j[12] then need[row.key]=missing end
+end
+if next(need) then
+for _,x in ipairs(m.pendingLots) do
+local k=o[1][x[1]][1]
+if need[k] then
+local available=0
+for _,p in ipairs(m.byName[k].sources) do available=available+p[5] end
+if available<need[k] then return "materials",need end
+end
+end
+return "input",need
+end
+return "finishing"
+end
+local function task(v,o,s,e,nt,details)
 local h=o and stat(o) or stq(v[2],v[3]);local w=h.awaiting;h.awaiting=nil
 local x={id=v[1],item=v[2],count=v[3],automatic=v[10],state=s,createdAt=v[6],deadline=v[5],replyChannel=v[4],progress=h,awaiting=w,detail=e}
 x.status=({[0]="failed","active","completed","queued","cancelling"})[s]
@@ -3912,11 +3950,11 @@ x.status="awaiting"
 for _,i in ipairs(o[4]) do
 local j=o[2][i]
 local why=P.diagnose(j[1],o[1][j[2]][1])
-if why[1]=="quarantined" then
+if details or why[1]=="quarantined" then
 local possible=false
 for _,v in ipairs(cand(j[1])) do
 local ready=true
-for _,n in ipairs(v) do if n and qt[n] then ready=false end end
+for _,n in ipairs(v) do if n and (qt[n] or details and P.status(n)) then ready=false end end
 if ready then possible=true;break end
 end
 if not possible then x.waiting=why;break end
@@ -3930,7 +3968,13 @@ x.materials=o[18]
 local z=s==0 or s==2
 x.jobs={total=#o[2],done=#o[2]-o[3],ready=z and 0 or #o[4],running=0};x.machines={};x.runningItems={}
 if not z then for i in pairs(o[7]) do for _,w in ipairs(o[2][i][17]) do local n=o[1][w[1]][1];local left=0;for _,p in ipairs(w[4]) do left=left+p[3] end;x.runningItems[n]=(x.runningItems[n] or 0)+left end end end
-if not z then for i in pairs(o[7]) do local j=o[2][i];local v=j[6] or {};x.jobs.running=x.jobs.running+1;x.machines[#x.machines+1]={item=o[1][j[2]][1],id=v[5] or v[2] or v[4] or v[1],endpoints=v,phase=j[14],batch=j[12],waiting=j.provider and j.provider.readError} end end
+if not z then for i in pairs(o[7]) do
+local j=o[2][i];local v=j[6] or {}
+x.jobs.running=x.jobs.running+1
+local machine={item=o[1][j[2]][1],id=v[5] or v[2] or v[4] or v[1],endpoints=v,phase=j[14],batch=j[12],waiting=j.provider and j.provider.readError}
+if details then machine.activity,machine.needs=P.activity(o,j) end
+x.machines[#x.machines+1]=machine
+end end
 x.jobs[z and "stopped" or "pending"]=x.jobs.total-x.jobs.done-x.jobs.running-x.jobs.ready
 end
 return x
@@ -4524,8 +4568,7 @@ end)
 if not ok then cf=oc;rg();rf();if tostring(e):find("Last machine",1,true) then return false,{"reserved",tostring(e)} end;error(e,0) end
 os.queueEvent("recipe_storage");return true
 end
-
-local function withdraw(k,count,dest,target,listed,only)
+local function withdraw(k,count,dest,target,listed,only,checkedOutputs)
 if type(k)~="string" or k=="" or fl(k) or k:sub(1,6)=="fluid:" or not pos(count) or count>2147483647 or type(dest)~="string" or dest=="" then return false,{"invalid"} end
 if P.blocked() then return false,{"recovery"} end
 if op then return false,{"training"} end
@@ -4613,12 +4656,14 @@ local space=0
 if target and db[k] then
 for _,d in ipairs(open) do space=space+math.max(0,math.min(d.limit,stack)-d.count) end
 end
-if #sources==0 then if busy then return false,busy end;return true,{requested=count,moved=0,reason="not_in_stock",craftShortage=math.min(count,space)},data end
 local available=0;for _,src in ipairs(sources) do available=available+src.left end
+if available<count and not checkedOutputs and not target and not only and not P.delivering
+and dest==cf.commandBox and P.collectOutputs(k)>0 then
+return withdraw(k,count,dest,nil,nil,nil,true)
+end
+if #sources==0 then if busy then return false,busy end;return true,{requested=count,moved=0,reason="not_in_stock",craftShortage=math.min(count,space)},data end
 local ranks={};for i,n in ipairs(si) do ranks[n]=i end
 table.sort(sources,function(a,b)if a.name==b.name then return a.slot<b.slot end;return ranks[a.name]<ranks[b.name] end)
-
-
 for _,src in ipairs(sources) do
 local sample=variants[src.nbt or false]
 local v=data[sample.name]["d"..sample.slot]
@@ -4970,7 +5015,7 @@ for sl=1,d.size do
 if left<=0 or #jobs>=128 then break end
 local old=d.list[sl];local key=ky(name,sl,v.name)
 local planned=sp[key]
-local share=policy.surplus and old and old.name==v.name and old.nbt==v.nbt and (not planned or planned[1]==v.name and not v.nbt)
+local share=policy.surplus and (old or planned and not rs[key]) and (not planned or planned[1]==v.name and not v.nbt)
 if (share or not rs[key] and not planned) and not ih[key] and not extras.writers[key] and not extras.waiters[key] and
 (not recovery or not (extras.depotSlots[key] or keep({}, {}, name,sl))) and
 ((pass==1 and old and old.name==v.name and old.nbt==v.nbt and old.count<detail.maxCount) or (pass==2 and not old)) then
@@ -5045,7 +5090,7 @@ end
 return moved
 end
 P.rejected={};P.refusedSlots={}
-function P.returnItems(n,items,inputs,skip,keepCount)
+function P.returnItems(n,items,inputs,skip,keepCount,force)
 local source={}
 for slot,x in pairs(items) do
 local left=x.count-(keepCount and keepCount[slot] or 0)
@@ -5054,7 +5099,7 @@ source[slot]={name=x.name,count=left,nbt=x.nbt}
 end
 end
 if not next(source) then return 0 end
-local policy={source=source,mode="blacklist",surplus={},cleanup=true,refused=P.refusedSlots[n] or {}}
+local policy={source=source,mode="blacklist",surplus={},cleanup=true,refused=not force and P.refusedSlots[n] or {}}
 local ok,count=pcall(extras.importItems,n,policy,true)
 for s,x in pairs(policy.refused) do
 if not source[s] or x.untilTime<=os.clock() then policy.refused[s]=nil end
@@ -5064,14 +5109,15 @@ if ok then return count,policy.surplus end
 lg("Output return from "..n.." deferred: "..tostring(count))
 return 0
 end
-function P.surplus(m,frame,j,o)
+function P.surplus(m,frame,j,o,force)
 local n=m.v[2]
 if not n or not next(frame[2]) then return 0 end
+local inputs=extras.outputOnly[n] and {} or m.byName
 local skip,needed={},{}
 local extra=false
 for slot,x in pairs(frame[2]) do
 if keep(m.r,m.v,n,slot) then skip[slot]=true
-elseif not m.byName[x.name] then extra=true end
+elseif not inputs[x.name] then extra=true end
 end
 if not extra then return 0 end
 if j then
@@ -5101,11 +5147,18 @@ for s,x in pairs(frame[2]) do if x.name==k then skip[s]=true end end
 end
 end
 end
-return P.returnItems(n,frame[2],m.byName,skip,needed)
+return P.returnItems(n,frame[2],inputs,skip,needed,force)
 end
-
 function P.outputPorts()
 local ports,matches={},{}
+local function addPort(n)
+if ports[n] then return ports[n] end
+local old=P.ports and P.ports[n] or {}
+local p={inputs={},skip={},due=old.due,read=old.read}
+ports[n]=p
+for _,s in ipairs((cf.keep or {})[n] or {}) do p.skip[s]=true end
+return p
+end
 local function outputs(selector)
 if matches[selector] then return matches[selector] end
 local found={}
@@ -5115,48 +5168,77 @@ end end
 matches[selector]=found
 return found
 end
+for _,choices in pairs(mn) do for _,v in ipairs(choices) do
+if extras.outputOnly[v[2]] then addPort(v[2]) end
+end end
 for _,g in pairs(db) do for _,r in ipairs(g) do
 if r[1][1]~="turtle" then
 for _,selector in ipairs(r[1]) do for _,v in ipairs(outputs(selector)) do
 local n=v[2]
-local port=ports[n]
-if not port then
-local old=P.ports and P.ports[n] or {}
-port={inputs={},skip={},due=old.due,read=old.read}
-ports[n]=port
-for _,s in ipairs((cf.keep or {})[n] or {}) do port.skip[s]=true end
-end
+if not extras.outputOnly[n] then
+local port=addPort(n)
 for _,x in ipairs(r[3]) do port.inputs[x[1]]=true end
 for i=1,2 do if v[i]==n then
 for _,s in ipairs((r[9] or {})[i] or {}) do port.skip[s]=true end
 end end
-end end
 end
 end end
-P.ports=ports;P.routes=db
 end
-function P.idleOutputs()
-if op or pl or P.blocked() or P.boxOwner then return end
-if P.rebuildPorts or P.routes~=db then P.outputPorts();P.rebuildPorts=nil end
-local now=os.epoch("utc")
-local function free(n)
-return not (lk[n] or P.scanLocks[n] or qt[n] or ts[n] or st[n] or n==tn or isBox(n) or held(n) or P.reconnecting(n))
+end end
+P.ports=ports;P.routes=db;P.rebuildPorts=nil
 end
+function P.collectOutputs(wanted)
+if op or (pl and not wanted) or P.blocked() or P.boxOwner then return 0 end
+if P.rebuildPorts or P.routes~=db then P.outputPorts() end
+local now,total=os.epoch("utc"),0
+local function eligible(n)
+if P.scanLocks[n] or qt[n] or ts[n] or st[n] or n==tn or isBox(n) or held(n) or P.reconnecting(n) then return false end
+local j=lk[n]
+if not j then return true end
+local m=j.provider
+return extras.outputOnly[n] and m and not j[9] and not j.stop and not j.read and not m.frame
+and (wanted or m.readError and not m.returnOnly or not m.v[2]) and qs[m.owner]~=nil
+end
+local function collect(n,p,items)
+if type(items)~="table" or not next(items) or not eligible(n) then return end
+if wanted then
+local hit=false
+for s,x in pairs(items) do if x.name==wanted and not p.skip[s] then hit=true;break end end
+if not hit then return end
+end
+local j=lk[n]
+if j and j.provider.v[2]==n then
+total=total+P.surplus(j.provider,{{},items,{},{}},j,qs[j.provider.owner],wanted)
+else
+total=total+P.returnItems(n,items,p.inputs,p.skip,nil,wanted)
+end
+end
+local batch=wanted and reads()
 for n,p in pairs(P.ports) do
-if (p.read or now>=(p.due or 0)) and not free(n) then p.read=nil;p.due=now+P.interval()
-elseif not p.read and now>=(p.due or 0) and peripheral.hasType(n,"inventory") then
+if wanted or p.read or now>=(p.due or 0) then
+if not eligible(n) then
+p.read=nil;p.due=now+P.interval()
+elseif wanted then
+p.read=nil;batch.add(n,"list")
+else
+if not p.read then
 p.due=now+P.interval()
+if peripheral.hasType(n,"inventory") then
 p.read=extras.backgroundTask(function()return pc(n,"list") end)
+end
 end
 if p.read and p.read.done then
 local items=p.read.filter;p.read=nil
-if type(items)=="table" and next(items) and free(n) then
-P.returnItems(n,items,p.inputs,p.skip)
+collect(n,p,items)
 end
 end
 end
 end
-
+if batch then
+for n,d in pairs(batch.run(true)) do collect(n,P.ports[n],d.list) end
+end
+return total
+end
 function P.clearLeftovers(n,why,probe)
 if not (why=="machine" or why=="interrupted transfer" or why=="unconfirmed transfer") then return end
 if st[n] or isBox(n) or n==tn or ts[n] or P.busy(n) or held(n) or qt[n]~=why then return end
@@ -5218,6 +5300,7 @@ end
 function P.keepSlots(v,n)
 local skip={}
 for _,s in ipairs((cf.keep or {})[n] or {}) do skip[s]=true end
+if extras.outputOnly[n] then return skip end
 local names={[n]=true}
 for k,g in pairs(cf.machines or {}) do for _,ports in ipairs(g) do
 if ports[1]==n or ports[2]==n then names[k]=true end
@@ -5440,7 +5523,7 @@ if not fl(name) and (dest and not peripheral.hasType(dest,"inventory") and perip
 or not db[name] and (db["~"..name] or extras.io.stock["~"..name])) then return "~"..name end
 return name
 end
-function extras.shellResource(name,medium,dest)
+function extras.shellResource(name,medium,dest,checkOutputs)
 if type(name)~="string" or #name>257 then return nil,"Invalid resource ID" end
 if name:match("^[%w_.%-]+:[%w_./%-]+$") then return name end
 if not name:match("^[%w_./%-]+$") then return nil,"Invalid resource ID" end
@@ -5467,6 +5550,19 @@ end
 for _,row in pairs(q.run(true)) do
 for _,x in pairs(row.list or {}) do add(x.name) end
 for k in pairs(row.fluids or {}) do add("~"..k) end
+end
+if checkOutputs and medium~="fluid" and not next(found) then
+if P.rebuildPorts or P.routes~=db then P.outputPorts() end
+local batch=reads()
+for n in pairs(P.ports) do
+if not qt[n] and not P.scanLocks[n] and not isBox(n) and not st[n] then batch.add(n,"list") end
+end
+for n,row in pairs(batch.run(true)) do
+local port=P.ports[n]
+for s,x in pairs(row.list or {}) do
+if not port.skip[s] and not port.inputs[x.name] then add(x.name) end
+end
+end
 end
 local names={};for k in pairs(found) do names[#names+1]=k end;table.sort(names)
 if #names==1 then return names[1] end
@@ -5503,13 +5599,13 @@ result[k]=amount
 end
 return result
 end
-function extras.shellKey(name,dest)
+function extras.shellKey(name,dest,checkOutputs)
 if type(name)~="string" then return nil,"Expected resource ID" end
 local medium
 if name:sub(1,5)=="item:" then medium="item";name=name:sub(6)
 elseif name:sub(1,6)=="fluid:" then medium="fluid";name=name:sub(7)
 elseif fl(name) then medium="fluid";name=name:sub(2) end
-local resolved,why=extras.shellResource(name,medium,dest)
+local resolved,why=extras.shellResource(name,medium,dest,checkOutputs)
 if not resolved then return nil,why end
 name=resolved
 if medium=="item" then return name elseif medium=="fluid" then return "~"..name end
@@ -5606,7 +5702,7 @@ end
 if kind=="submit" or kind=="request" then
 if not int(a[2],1) or a[3]~=nil and type(a[3])~=(kind=="request" and "table" or "boolean") then return invalid() end
 if op then return false,{"training"} end
-local k,why=extras.shellKey(a[1]);if not k then return false,{"invalid",why} end
+local k,why=extras.shellKey(a[1],nil,kind=="request");if not k then return false,{"invalid",why} end
 local function destination(key) return fl(key) and extras.fluidDestination() or not fl(key) and cf.commandBox or nil end
 if kind=="request" then
 local amounts={[k]=a[2]};local keys={k}
@@ -5703,7 +5799,7 @@ local function api(v,b,advisory)
 local a,id,x,y=v[3],v[4],v[5],v[6]
 local nt=os.epoch("utc")
 local function one(id)
-local o=qs[id];if o then return task(o[17],o,(o[14] or o[10]) and 4 or 1,o[14] or o[10],nt) end
+local o=qs[id];if o then return task(o[17],o,(o[14] or o[10]) and 4 or 1,o[14] or o[10],nt,a=="tasks.get" and x=="details") end
 for i,q in ipairs(cq) do if q[1]==id then local t=task(q,nil,3,nil,nt);t.position=i;return t end end
 return ht[id] and ht[id][5]
 end
@@ -5960,11 +6056,17 @@ end
 if f~="get" and P.blocked() and d~="network" and not (d=="quarantine" and f=="delete") then return false,{"recovery"} end
 if d=="recipes" then
 if f~="get" and #bk.missing>0 then return false,{"recipe_missing",bk.missing} end
+if f=="get" and type(id)=="string" and id:match("^%d+$") then id=tonumber(id) end
 local k,i,r
 if f~="add" then for n,g in pairs(db) do for j,z in ipairs(g) do if z[11]==id then k,i,r=n,j,z;break end end;if r then break end end
 if not r then return false,{"unknown"} end
 end
-if f=="get" then local t=rec(k,r);t.recipe=r;return true,t end
+if f=="get" then
+local t=rec(k,r)
+t.machines={table.unpack(r[1])}
+t.recipe=r;t.priority=i
+return true,t
+end
 if r and f~="move" then
 for _,o in pairs(qs) do for _,j in ipairs(o[2]) do
 if j[5]~=2 and j[1][11]==r[11] then return false,{"reserved","Recipe in use by "..o[17][1]} end
@@ -6343,7 +6445,7 @@ ready()
 admit()
 local now=os.clock()
 if (#nq==0 and #aq==0) or now>=(extras.backgroundDue or 0) then
-do local ok,e=pcall(P.idleOutputs);if not ok then lg(e) end end
+do local ok,e=pcall(P.collectOutputs);if not ok then lg(e) end end
 extras.backgroundDue=now+.5
 for _,fn in ipairs({extras.ioTick,extras.stockTick}) do
 local ok,e=pcall(fn);if not ok then pl=false;lg(e) end
@@ -6416,7 +6518,6 @@ local g=cf.machines[n]
 for _,x in ipairs(g) do if textutils.serialiseJSON(x)==textutils.serialiseJSON(endpoints) then return end end
 g[#g+1]=endpoints
 end
-
 local function scan(md,n,io,ff,stop,remote,device,slots,spareSlots,session)
 local tn,turtle,gr=remote or tn,device or turtle,slots or gr
 assert(turtle and not P.blocked() and (session or not next(qs) and not next(extras.writers)),"Scanner unavailable during transfers")
@@ -6824,7 +6925,7 @@ local changed={}
 for _,slot in ipairs(consumed) do changed[slot]=true end
 for _,p in ipairs(state.results) do if p[3]>0 then changed[p[3]]=true end end
 for s in pairs(before[1]) do if not staged[s] and not (ii==oo and changed[s]) then ki[#ki+1]=s end end
-for s in pairs(before[2]) do if not changed[s] or ii~=oo and not (state.now[2][s] and P.delta(before[2][s],state.now[2][s])>0) then ko[#ko+1]=s end end
+if ii==oo then for s in pairs(before[2]) do if not changed[s] then ko[#ko+1]=s end end end
 table.sort(ki);table.sort(ko)
 for i,x in ipairs(state.results) do
 local v={r[1],x[2],r[3],r[4],x[3],x[4],64};local t={}
@@ -7435,4 +7536,3 @@ end
 pcall(parallel.waitForAll,table.unpack(calls))
 end
 if not ok then lg(e) end
-
