@@ -94,10 +94,11 @@ return api
 ]====],
  ["cli.lua"]=[====[-- Standalone CC:Tweaked commands. All transfers and orders remain controller-owned.
 local help={
+ recipe="recipes list [search]\nrecipes get <number|item|@controller-id>\nrecipes delete <number>\nThe singular recipe command works too.",
+ tasks="tasks [list]\ntasks get <number|order-id>\ntasks end <number|order-id>\nNumbers come from the last tasks list on this computer. cancel also works.",
  craft="craft\nTest the middle 3x3 of the shared item TBOX using an idle crafting turtle first. Confirm with y/N.",
  scan='scan <registered-name|machine> [fluid:mB, ...]\nscan {machine_type,machine_name,...} [fluid:mB, ...]\nExample: scan SBF1 water:100, biofuel:300',
  register='register {item_in,item_out,fluid_in,fluid_out} <name>\nUse false for unused ports. Example: register {input_1,output_1,false,false} SBF1\nregister list | register delete <name> (local only)',
- recipe='recipe list [search_term]\nrecipe get <id>\nrecipe delete <id>',
  submit="submit status <order-id>\nsubmit <id> <count> [autoRequest]\nDefault false. Fluid counts are mB; true delivers to the appropriate TBOX after production.",
  request='request <id> <count> [fluid:mB, ...]\nMove available resources to the item/fluid TBOX.',
  peripheral="peripheral set TBOX <inventory>\nperipheral set fluidTBOX <tank>\nperipheral set buffer <inventory>",
@@ -174,6 +175,18 @@ local function aliasName(s)
 end
 local function parse(c,a)
  local n=#a
+ if c=="recipe" then
+  assert(a[1]=="list" or (a[1]=="get" or a[1]=="delete") and n==2 and a[2]~="","Expected recipes list, get or delete")
+  if a[1]=="delete" then assert(a[2]:match("^#?%d+$"),"Delete needs a local recipe number") end
+  return a
+ end
+ if c=="tasks" then
+  if n==0 or n==1 and a[1]=="list" then return {"list"} end
+  local action=a[1]=="get" or a[1]=="status" or a[1]=="cancel" or a[1]=="end"
+  if n==1 and not action then return {"get",a[1]} end
+  assert(n==2 and action and a[2]~="","Expected tasks, tasks get <id> or tasks end <id>")
+  return a
+ end
  if c=="submit" and a[1]=="status" then assert(n==2 and a[2]~="","Expected an order ID");return a end
  if c=="craft" then assert(n==0,"Too many arguments");return {mode=3,io={},ff={},fromBox=true} end
  if c=="register" then
@@ -184,10 +197,6 @@ local function parse(c,a)
   local t=endpoints(first);assert(#t==4,"Expected four ports; use false for unused ports")
   local any=false;for _,v in ipairs(t) do if v then any=true end end;assert(any,"Select at least one port")
   return {action="set",name=aliasName(name),ports=t}
- end
- if c=="recipe" then
-  assert(a[1]=="list" or (a[1]=="get" or a[1]=="delete") and n==2,"Expected recipe list, get or delete")
-  return a
  end
  if c=="scan" then
   assert(n>0,"Select a machine or registration")
@@ -242,28 +251,6 @@ local function parse(c,a)
   end
  else error("Invalid action",0) end
  return a
-end
-local function recipeCommand(p,call)
- local path="/recipe-ids.json";local ids=loadLocal(path)
- if p[1]=="list" then
-  local q=table.concat(p," ",2):lower();local rows=call("recipes.list")
-  local reverse={};for i,id in ipairs(ids) do reverse[id]=i end
-  local lines,changed={},false
-  for _,r in ipairs(rows) do
-   if r.name:sub(1,1)~="~" and r.name:lower():find(q,1,true) then
-    local id=string.format("%.0f",r.id);local n=reverse[id]
-    if not n then n=#ids+1;ids[n]=id;reverse[id]=n;changed=true end
-    lines[#lines+1]=n.." | "..r.name
-   end
-  end
-  if changed then saveLocal(path,ids) end
-  print(#lines>0 and table.concat(lines,"\n") or "No matching recipes")
- else
-  local n=integer(p[2]);local id=ids[n]
-  assert(id,"Unknown ID. Run recipe list first.")
-  local r=call("recipes."..p[1],assert(tonumber(id),"Invalid stored recipe ID"))
-  if p[1]=="get" then r.id=n;print(textutils.serialize(r)) else print("Deleted recipe "..n) end
- end
 end
 local function rule(r)
  local row={"#"..r.id}
@@ -343,7 +330,141 @@ local function showTask(r)
  if type(r.awaiting)=="table" then line=line.." - waiting for "..table.concat(r.awaiting,", ") end
  return line
 end
+-- Local recipe numbers are append-only. Store the full controller ID as
+-- decimal text so a large epoch-based ID survives a JSON round trip.
+local function display(lines)
+ local show=textutils.pagedPrint or print
+ show(table.concat(lines,"\n"))
+end
+local function recipeCommand(p,api,call)
+ local action,key=p[1],p[2]
+ local path="/recipe-ids.json"
+ local ids=loadLocal(path)
+ local function index(filter,exact)
+  local reverse,matches={},{}
+  for i,id in ipairs(ids) do reverse[tostring(id)]=i end
+  local changed=false
+  for _,r in ipairs(call("recipes.list")) do
+   local name=r.name:lower()
+   local short=name:match("^[^:]+:(.+)$") or name
+   if name:find(filter,1,true) and (not exact or name==filter or short==filter) then
+    local id=string.format("%.0f",r.id)
+    local n=reverse[id]
+    if not n then n=#ids+1;ids[n]=id;reverse[id]=n;changed=true end
+    matches[#matches+1]={n=n,name=r.name}
+   end
+  end
+  if changed then saveLocal(path,ids) end
+  return matches
+ end
+ local function list(rows,first)
+  local lines={first}
+  for _,r in ipairs(rows) do lines[#lines+1]=r.n.." | "..r.name end
+  if #lines==0 then print("No matching recipes") else display(lines) end
+ end
+ if action=="list" then return list(index(table.concat(p," ",2):lower())) end
+ local digits=key:match("^#?(%d+)$")
+ local n=digits and tonumber(digits)
+ local raw=key:match("^@(%d+)$")
+ if action=="get" and (raw or n and n>2147483647) then
+  raw=raw or digits
+ elseif action=="get" and not n then
+  local rows=index(key:lower(),true)
+  assert(#rows>0,"Unknown recipe. Run recipes list to search.")
+  if #rows>1 then return list(rows,"Several recipes match. Use recipes get with a number.") end
+  n=rows[1].n
+ elseif action=="get" and not ids[n] then
+  index("")
+ end
+ local id=tonumber(raw or ids[n])
+ assert(id and id>0 and id<=9007199254740991 and id%1==0,"Unknown recipe number. Run recipes list first.")
+ local info,err=api.call("recipes."..action,id)
+ if not info then
+  if type(err)=="table" and err[1]=="unknown" then error("Recipe no longer exists. Run recipes list again.",0) end
+  error(failure(err),0)
+ end
+ if action=="delete" then print("Deleted recipe "..n);return end
+ local r=info.recipe
+ assert(type(r)=="table" and type(r[1])=="table","Incomplete recipe from controller")
+ local lines={"Recipe "..(raw and "@"..raw or "#"..n).."  "..info.name,
+              "Machines  "..table.concat(r[1],", "),"Inputs"}
+ local function row(k,amount,slot)
+  lines[#lines+1]="  "..resource(k,amount)..(slot and slot>0 and "  slot "..slot or "")
+ end
+ for _,x in ipairs(r[3] or {}) do for i=2,#x,2 do row(x[1],x[i+1],x[i]) end end
+ for _,x in ipairs(r[4] or {}) do row("~"..x[1],x[2]) end
+ lines[#lines+1]="Outputs"
+ row(info.name,r[2],r[5])
+ for _,x in ipairs(r[8] or {}) do row(x[1],x[2],x[3]) end
+ if r[10] then lines[#lines+1]="Batch limit  "..r[10] end
+ display(lines)
+end
+local function machineStatus(m)
+ local a,d=m.activity,m.needs
+ if m.waiting then return m.waiting end
+ if a=="behind" then return "Waiting for order "..tostring(d).." to finish" end
+ if a=="retry" then return "Retrying "..resource(d.item,math.floor(d.count)).." to "..d.destination end
+ if a=="output" or a=="input" or a=="materials" then
+  local rows={}
+  for k,n in pairs(d) do rows[#rows+1]=resource(k,math.floor(n)) end
+  table.sort(rows)
+  local label=a=="output" and "Waiting for output " or a=="input" and "Waiting to insert " or "Waiting for ingredients "
+  return label..table.concat(rows,", ")
+ end
+ local labels={crafting="Crafting",supplying="Sending ingredients",collecting="Collecting output",
+               cancelling="Cancelling",finishing="Finishing"}
+ return (labels[a] or "Processing").." "..m.item
+end
+local function showOrder(lines,r,n)
+ local progress=(r.progress or {})[r.item] or {}
+ local got=math.min(progress[1] or 0,r.count)
+ lines[#lines+1]=(n and "#"..n.."  " or "")..r.status.."  "..resource(r.item,string.format("%.0f/%.0f",got,r.count))
+ lines[#lines+1]="  ID "..r.id
+ local function add(msg)lines[#lines+1]="  "..msg end
+ if r.state==4 then add("Cancellation requested. Check again for completion.");return end
+ if r.waiting then add(failure(r.waiting))
+ elseif r.position then add("Waiting in queue at position "..r.position)
+ elseif r.awaiting and #r.awaiting>0 then add("Waiting for a machine or input space on "..table.concat(r.awaiting,", ")) end
+ for _,m in ipairs(r.machines or {}) do
+  local v=m.endpoints or {}
+  local name=v[5] or m.id or "Machine"
+  if not v[5] and v[1] and v[2] and v[1]~=v[2] then name=v[1].." -> "..v[2] end
+  add(name.."  "..machineStatus(m))
+ end
+ if r.state==0 and r.status~="cancelled" and r.detail then add(failure(r.detail)) end
+ if r.delivery then add("TBOX received "..tostring(r.delivery.moved or 0).."/"..r.count) end
+end
+local function tasksCommand(p,call)
+ -- A number refers to the last displayed ID, never to a live queue
+ -- position. Finishing an order cannot redirect a subsequent cancel.
+ local path="/task-ids.json"
+ local lines={}
+ if p[1]=="list" then
+  local result=call("tasks.get",false,"details")
+  local ids={}
+  for i,r in ipairs(result.tasks) do ids[i]=r.id;showOrder(lines,r,i) end
+  if #ids==0 then print("No active or queued tasks.");return end
+  local old=loadLocal(path)
+  if textutils.serialiseJSON(old)~=textutils.serialiseJSON(ids) then saveLocal(path,ids) end
+ else
+  local key=p[2]
+  local short=key:match("^#?(%d+)$")
+  local id=key
+  if short then
+   id=loadLocal(path)[tonumber(short)]
+   assert(type(id)=="string","Unknown task number. Run tasks first.")
+  elseif key:sub(1,1)=="@" then id=key:sub(2) end
+  assert(id~="","Expected an order ID")
+  local result
+  if p[1]=="cancel" or p[1]=="end" then result=call("tasks.cancel",id)
+  else result=call("tasks.get",id,"details") end
+  showOrder(lines,result)
+  if result.jobs then lines[#lines+1]="  Jobs completed "..result.jobs.done.."/"..result.jobs.total end
+ end
+ display(lines)
+end
 return function(c,...)
+ if c=="recipes" then c="recipe" end
  local a={...}
  if a[1]=="help" or a[1]=="--help" or c=="peripheral" and a[1]=="set" and (a[2]=="help" or a[2]=="--help" or a[3]=="help" or a[3]=="--help") then usage(c);return true end
  local ok,p=pcall(parse,c,a)
@@ -377,7 +498,8 @@ return function(c,...)
   return line
  end
  local success,why=pcall(function()
-  if c=="recipe" then recipeCommand(p,call);return end
+  if c=="recipe" then recipeCommand(p,api,call);return end
+  if c=="tasks" then tasksCommand(p,call);return end
   if c=="register" then
    local aliases=loadLocal(aliasPath)
    local r=call("command","register",p.ports)
@@ -486,6 +608,10 @@ end
 ]====],
  ["submit.lua"]=[====[return require("cli")("submit", ...)
 ]====],
+ ["recipes.lua"]=[====[return require("cli")("recipes", ...)
+]====],
+ ["tasks.lua"]=[====[return require("cli")("tasks", ...)
+]====],
 }
 local needed,bytes={},0
 local backupDir
@@ -519,4 +645,4 @@ end end
 if backupDir then print("Previous commands backed up to "..backupDir) end
 for _,row in ipairs(needed) do writeChecked("/"..row.name,files[row.name]) end
 print("Commands installed. Run from /")
-print("Try register help, scan help or recipe help.")
+print("Try tasks help, recipes help, register help or scan help.")
